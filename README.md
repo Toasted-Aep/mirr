@@ -1,74 +1,107 @@
 # Mirr
 
-Windows 11 wireless hub for AirPlay screen mirroring, lossless AirPlay 2 / Dolby Atmos audio, outbound casting, and LocalSend — built with Rust and Tauri 2.
+Your iPhone's screen in a small window on your PC, and its music on your PC's speakers.
 
-## Features
+There's no cable, and nothing to install on the phone. Open Screen Mirroring, pick Mirr, and the phone is on your desktop.
 
-- **AirPlay screen mirroring** — UxPlay/GStreamer runs as a hidden sidecar (`CREATE_NO_WINDOW`) on port `7100` and docks directly inside the app window (`SetParent` + rounded GDI region), with Theater and PiP modes.
-- **AirPlay 2 lossless & spatial audio** — Embedded pure-Rust `openairplay2` receiver on port `7000` with direct WASAPI output, Dolby Atmos / Spatial Audio support, Now Playing metadata/artwork, and per-app volume control.
-- **Outbound casting (AirCast)** — Captures Windows audio via WASAPI loopback and streams to Google Cast (`rust_cast`), AirPlay, and UPnP/DLNA targets.
-- **LocalSend v2** — Native Rust UDP multicast discovery (`224.0.0.167:53317`) and HTTP file transfer (`:53317`). Received files save to `%USERPROFILE%\Downloads\Mirr`.
-- **Android mirroring** — Optional 60 fps USB/wireless mirroring via `scrcpy`.
-- **System tray & persisted settings** — Configurable close behavior (hide to tray, minimize, or quit), saved to `%LOCALAPPDATA%\Mirr\settings.json`.
+![A trail map on an iPhone, shown in a small window next to a weekend plan on the PC](docs/images/mirr.jpg)
 
-## Requirements
+*The phone screens, songs and documents in these pictures are examples made for this page.*
 
-- Windows 11 (WebView2 preinstalled)
-- [UxPlay](https://github.com/FDH2/UxPlay): `winget install --id leapbtw.uxplay -e` (auto-detected in `C:\Program Files (x86)\uxplay-windows`, or place `uxplay.exe` in `src-tauri/engines/`)
-- Allow Mirr and UxPlay through Windows Firewall on private networks (TCP/UDP + mDNS)
+## Get Mirr
 
-## Run & build
+You need a 64-bit PC with Windows 11.
 
-Prerequisites: [Rust](https://rustup.rs), MSVC C++ Build Tools, Node.js.
+1. Download the installer from [the latest release](https://github.com/Toasted-Aep/mirr/releases/latest) and open it. Mirr isn't signed, so Windows may say that it doesn't know the publisher. Choose **More info**, then **Run anyway**.
+2. For the iPhone's screen, install [UxPlay](https://github.com/FDH2/UxPlay) too, then start Mirr again. Music works without it.
+
+   ```powershell
+   winget install --id leapbtw.uxplay -e
+   ```
+
+3. When Windows asks about the firewall, allow Mirr and UxPlay on private networks.
+
+## Start
+
+![Mirr's waiting window in light and in dark, with the name to pick on the phone](docs/images/waiting.jpg)
+
+1. On your iPhone, open Control Centre and tap **Screen Mirroring**.
+2. Pick **Mirr**.
+
+Both need to be on the same network. After that you can close the window: Mirr waits by the clock, opens by itself when your phone connects, and goes away again when it leaves. To quit, right-click its icon by the clock.
+
+## Just the screen
+
+![The same window turned sideways, with a photo of a lake filling it](docs/images/sideways.jpg)
+
+- The window has the shape of your phone, and turns when you turn it.
+- Volume, keep on top and full screen are in the bar. Everything else is behind the dots.
+- Zoom in up to 300% with `+` and `-`. Press `0` to go back.
+- In full screen (`F11`), move the mouse to the top edge for the bar. `Esc` takes you out.
+
+## Music
+
+![Three views of a song playing in Mirr: its cover, the next songs, and the lyrics with the current line lit](docs/images/music.jpg)
+
+In a music app, tap AirPlay and pick the Mirr with something after its name, like **Mirr Audio** or **Mirr (Dolby Atmos)**. Your PC plays the song and shows its cover.
+
+- **Play, pause, skip and move within the song** from the PC, when the app on the phone allows it.
+- **Next songs:** click the line under the buttons to see what's coming. It works with Apple Music. Other apps may not share their list.
+- **Lyrics:** click the speech bubble, and the line being sung lights up.
+- **Speakers:** choose where the sound comes from in the settings.
+
+## Behind the dots
+
+- **Send a file:** to any device with [LocalSend](https://localsend.org) open, or drop it on the window. Files you receive go to `Downloads\Mirr`.
+- **Play this PC's sound on a speaker:** any Google Cast speaker at home.
+- **Mirror an Android phone:** by cable or Wi-Fi, if you have [scrcpy](https://github.com/Genymobile/scrcpy).
+- **Settings:** the name on your phone, the picture, the sound and what closing the window does.
+
+<img src="docs/images/settings.jpg" alt="Mirr's settings on one page" width="380">
+
+## Good to know before you start
+
+- **Lyrics come from the internet.** Only when you open them, Mirr sends the song's title, artist, album and length to [LRCLIB](https://lrclib.net), a free lyrics library. It saves nothing on your PC.
+- **You can only watch the iPhone.** Taps and typing stay on the phone.
+- **There's no password.** Anyone on your network can pick Mirr, or send it a file without you being asked, so use it on a network you trust.
+- **Files aren't encrypted on the way.** To send one from the PC, first switch off Encryption in LocalSend's settings on the other device.
+- **Android phones** need USB or Wireless debugging switched on.
+
+## Build it yourself
+
+You need [Rust](https://rustup.rs) and Microsoft's C++ Build Tools, and UxPlay for the screen.
 
 ```powershell
-# UI only in browser (demo mode, no build step)
+git clone https://github.com/Toasted-Aep/mirr.git
 cd mirr
-python -m http.server 8777 --bind 127.0.0.1 --directory src
-
-# Native Tauri app
-npm install
-npm run dev       # dev build
-npm run build     # .msi / .exe installer
-
-# Standalone release binary -> src-tauri/target/release/mirr.exe
-cd src-tauri
-cargo build --release
+& ".\Start Mirr.bat"
 ```
 
-`scripts/setup-windows.ps1` automates toolchain setup. `src-tauri/build.rs` watches `../src` so frontend edits trigger a fresh embed on rebuild.
+The first start builds Mirr, which takes a few minutes. After that it opens straight away.
 
-## Layout
+`scripts\setup-windows.ps1` can install all three and set up the firewall for you. Run it as an administrator, and expect a download of several GB. To make the installer, you also need [Node.js](https://nodejs.org): run `npm install`, then `npm run build`.
 
-```text
-mirr/
-  src/                   Static frontend (index.html, styles.css, app.js)
-  src-tauri/
-    Cargo.toml
-    tauri.conf.json      Frameless window & bundle config
-    src/
-      lib.rs             Tauri commands, tray icon, lifecycle & settings
-      engines.rs         UxPlay supervisor, config persistence
-      embed.rs           Win32 video-window docking
-      audio.rs           Per-app WASAPI volume & Spatial/Dolby Atmos probe
-      airplay2/          Embedded openairplay2 receiver & WASAPI sink
-      aircast/           Google Cast, AirConnect, DIAL/DLNA, loopback, scrcpy
-      discovery.rs       mDNS device browser
-      localsend.rs       LocalSend v2 multicast + HTTP server
-      nowplaying.rs      Now Playing metadata/artwork bridge
-      dacp.rs            AirPlay 1 remote playback controls
-  tests/frontend/        Node.js frontend test suite
-  scripts/setup-windows.ps1
-```
+## Inside
 
-## Tests
+Mirr is written in Rust with Tauri 2, and its window is plain HTML, CSS and JavaScript.
 
-```powershell
-cd mirr
-node --test tests\frontend\*.test.js
-cargo test -j 2 --manifest-path src-tauri\Cargo.toml
-```
+| Where | What |
+|---|---|
+| `src` | The window and the settings |
+| `src-tauri/src/engines.rs`, `embed.rs` | Running UxPlay, and fitting its picture into the window |
+| `src-tauri/src/airplay2` | Receiving music |
+| `src-tauri/vendor/openairplay2` | The AirPlay 2 receiver, with the phone's controls and next songs added |
+| `src-tauri/src/aircast` | Google Cast speakers and Android phones |
+| `src-tauri/src/localsend.rs` | Sending and receiving files |
 
-## License
+`cargo test --manifest-path src-tauri\Cargo.toml` runs the tests.
 
-Mirr is MIT-licensed. UxPlay and GStreamer are GPL and run as separate, unmodified sidecar processes.
+## Licence
+
+Mirr is [MIT-licensed](LICENSE). It isn't made or approved by Apple.
+
+- The AirPlay 2 receiver is a changed copy of [openairplay2](https://github.com/st3fan/openairplay2) by Stefan Arentz, also MIT. It holds a few tables of data that come from Apple's FairPlay, which the MIT licence doesn't cover. [Its notice](src-tauri/vendor/openairplay2/NOTICE.md) says more.
+- The other parts inside Mirr, and their licences, are in [THIRD-PARTY-LICENSES.txt](THIRD-PARTY-LICENSES.txt).
+- UxPlay and GStreamer are GPL. They aren't part of Mirr or its installer, and run as separate programs.
+
+Found a problem or have an idea? [Open an issue](https://github.com/Toasted-Aep/mirr/issues).
