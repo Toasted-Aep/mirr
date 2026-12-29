@@ -1,0 +1,9 @@
+[env]
+RUST_TEST_THREADS = "1"
+GST_REGISTRY_1_0 = { value = "target/gst-registry-test.bin", relative = true }
+GST_REGISTRY_FORK = "no"
+
+[target.'cfg(windows)']
+rustflags = [
+    "-C", "link-arg=/MANIFESTDEPENDENCY:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'",
+]

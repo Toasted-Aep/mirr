@@ -1,0 +1,97 @@
+# openairplay2 0.5.0 from crates.io with one addition: src/remote.rs, which
+# sends play, pause, skip and seek back to the phone. See NOTICE.md.
+
+[package]
+edition = "2021"
+rust-version = "1.88"
+name = "openairplay2"
+version = "0.5.0"
+build = false
+autolib = false
+autobins = false
+autoexamples = false
+autotests = false
+autobenches = false
+description = "Embeddable AirPlay 2 audio receiver library (network in, PCM + events out)"
+documentation = "https://docs.rs/openairplay2"
+readme = "README.md"
+keywords = [
+    "airplay",
+    "airplay2",
+    "audio",
+    "receiver",
+    "raop",
+]
+categories = [
+    "multimedia::audio",
+    "network-programming",
+]
+license = "MIT"
+repository = "https://github.com/st3fan/openairplay2"
+
+[lib]
+name = "openairplay2"
+path = "src/lib.rs"
+
+[dependencies.base64]
+version = "0.22"
+
+[dependencies.chacha20poly1305]
+version = "0.10"
+
+[dependencies.ed25519-dalek]
+version = "2"
+features = ["rand_core"]
+
+[dependencies.hex]
+version = "0.4"
+
+[dependencies.hkdf]
+version = "0.12"
+
+[dependencies.log]
+version = "0.4"
+
+[dependencies.num-bigint]
+version = "0.4"
+
+[dependencies.plist]
+version = "1"
+
+[dependencies.rand]
+version = "0.8"
+
+[dependencies.sha2]
+version = "0.10"
+
+[dependencies.symphonia]
+version = "0.5"
+features = ["aac"]
+default-features = false
+
+[dependencies.tokio]
+version = "1"
+features = [
+    "macros",
+    "rt",
+    "net",
+    "io-util",
+    "sync",
+    "time",
+]
+
+[dependencies.uuid]
+version = "1"
+features = ["v4"]
+
+[dependencies.zbus]
+version = "5"
+features = ["tokio"]
+default-features = false
+
+[dev-dependencies.tokio]
+version = "1"
+features = [
+    "rt-multi-thread",
+    "macros",
+]

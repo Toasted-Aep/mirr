@@ -17,12 +17,8 @@ fn engines_rs_path() -> PathBuf {
     manifest_path().join("src/engines.rs")
 }
 
-fn app_js_path() -> PathBuf {
-    manifest_path().join("../src/app.js")
-}
-
-fn index_html_path() -> PathBuf {
-    manifest_path().join("../src/index.html")
+fn settings_path(file: &str) -> PathBuf {
+    manifest_path().join("../src").join(file)
 }
 
 fn uxplay_exe_path() -> Option<PathBuf> {
@@ -86,7 +82,7 @@ mod tier1_feature_coverage {
     #[test]
     fn test_tier1_f1_05_default_engine_config_transport_controls_disabled() {
         let cfg = EngineConfig::default();
-        assert!(!cfg.show_transport_controls, "Transport controls must be disabled by default on initial setup");
+        assert!(cfg.show_transport_controls, "Play and skip buttons show from the first start");
     }
 
     #[test]
@@ -223,101 +219,25 @@ mod tier1_feature_coverage {
         assert!(!fn_body.contains(r#""-vc""#), "build_uxplay_cmd must not pass -vc flag");
     }
 
-    // Feature 4: Frontend runtimeSettings Defaults (vsync: true)
+    // Features 4 and 5: the three pictures in the settings window
     #[test]
-    fn test_tier1_f4_01_app_js_runtime_settings_vsync_is_true() {
-        let content = fs::read_to_string(app_js_path()).expect("read app.js");
-        assert!(
-            content.contains("vsync: true"),
-            "app.js runtimeSettings must set vsync: true by default"
-        );
+    fn test_tier1_f4_01_settings_page_offers_the_three_pictures() {
+        let content = fs::read_to_string(settings_path("settings.html")).expect("read settings.html");
+        for id in ["low", "smooth", "saver"] {
+            assert!(content.contains(&format!(r#"<option value="{id}">"#)), "settings.html must offer {id}");
+        }
     }
 
     #[test]
-    fn test_tier1_f4_02_app_js_runtime_settings_fps_is_60() {
-        let content = fs::read_to_string(app_js_path()).expect("read app.js");
-        assert!(
-            content.contains("fps: 60"),
-            "app.js runtimeSettings must set fps: 60 by default"
-        );
-    }
-
-    #[test]
-    fn test_tier1_f4_03_app_js_runtime_settings_broadcast_name_is_mirr() {
-        let content = fs::read_to_string(app_js_path()).expect("read app.js");
-        assert!(
-            content.contains(r#"broadcastName: "Mirr""#),
-            "app.js runtimeSettings must set broadcastName: 'Mirr'"
-        );
-    }
-
-    #[test]
-    fn test_tier1_f4_04_app_js_preset_key_mapping_for_sync() {
-        let content = fs::read_to_string(app_js_path()).expect("read app.js");
-        assert!(
-            content.contains(r#"runtimeSettings.vsync ? "60-sync" : "60-low""#),
-            "app.js syncSettingsUI must map vsync=true to '60-sync'"
-        );
-    }
-
-    #[test]
-    fn test_tier1_f4_05_app_js_preset_click_handler_updates_vsync() {
-        let content = fs::read_to_string(app_js_path()).expect("read app.js");
-        assert!(
-            content.contains(r#"else if (p === "60-sync") { runtimeSettings.fps = 60; runtimeSettings.vsync = true; }"#),
-            "app.js preset handler must update runtimeSettings.vsync = true for 60-sync"
-        );
-    }
-
-    // Feature 5: Default UI Preset Button in index.html (60-sync active)
-    #[test]
-    fn test_tier1_f5_01_index_html_preset_60_sync_is_active() {
-        let content = fs::read_to_string(index_html_path()).expect("read index.html");
-        assert!(
-            content.contains(r#"<button class="seg-btn active" type="button" data-preset="60-sync">"#),
-            "index.html must mark 60-sync as active preset button"
-        );
-    }
-
-    #[test]
-    fn test_tier1_f5_02_index_html_preset_60_low_is_not_active() {
-        let content = fs::read_to_string(index_html_path()).expect("read index.html");
-        assert!(
-            !content.contains(r#"<button class="seg-btn active" type="button" data-preset="60-low">"#),
-            "index.html must not mark 60-low as active preset button"
-        );
-        assert!(
-            content.contains(r#"<button class="seg-btn" type="button" data-preset="60-low">"#),
-            "index.html must have 60-low button in inactive state"
-        );
-    }
-
-    #[test]
-    fn test_tier1_f5_03_index_html_preset_30_eco_is_not_active() {
-        let content = fs::read_to_string(index_html_path()).expect("read index.html");
-        assert!(
-            !content.contains(r#"<button class="seg-btn active" type="button" data-preset="30-eco">"#),
-            "index.html must not mark 30-eco as active preset button"
-        );
-    }
-
-    #[test]
-    fn test_tier1_f5_04_index_html_exactly_one_preset_button_is_active() {
-        let content = fs::read_to_string(index_html_path()).expect("read index.html");
-        let group_start = content.find(r#"id="setPresetGroup""#).expect("find setPresetGroup");
-        let group_end = content[group_start..].find("</div>").expect("find closing div") + group_start;
-        let group_html = &content[group_start..group_end];
-
-        let active_count = group_html.matches(r#"class="seg-btn active""#).count();
-        assert_eq!(active_count, 1, "Exactly one preset button in setPresetGroup must be active");
-    }
-
-    #[test]
-    fn test_tier1_f5_05_index_html_preset_group_contains_all_three_presets() {
-        let content = fs::read_to_string(index_html_path()).expect("read index.html");
-        assert!(content.contains(r#"data-preset="60-low""#), "Must contain 60-low preset");
-        assert!(content.contains(r#"data-preset="60-sync""#), "Must contain 60-sync preset");
-        assert!(content.contains(r#"data-preset="30-eco""#), "Must contain 30-eco preset");
+    fn test_tier1_f5_01_pictures_set_frame_rate_and_vsync() {
+        let content = fs::read_to_string(settings_path("settings.js")).expect("read settings.js");
+        for line in [
+            "low: { fps: 60, vsync: false }",
+            "smooth: { fps: 60, vsync: true }",
+            "saver: { fps: 30, vsync: false }",
+        ] {
+            assert!(content.contains(line), "settings.js must keep {line}");
+        }
     }
 }
 
@@ -679,7 +599,7 @@ mod tier3_cross_feature_combinations {
         assert_eq!(json_val["audioOutputDevice"], "default");
         assert_eq!(json_val["autoSwitchAudioOutput"], true);
         assert_eq!(json_val["preferDolbyAtmos"], true);
-        assert_eq!(json_val["showTransportControls"], false);
+        assert_eq!(json_val["showTransportControls"], true);
         assert_eq!(json_val["receiverMode"], "dual");
     }
 

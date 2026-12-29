@@ -166,158 +166,218 @@ fn run_fallback_silence_loop() {
 }
 
 #[cfg(windows)]
+struct CoTaskMemGuard<T>(*mut T);
+
+#[cfg(windows)]
+impl<T> CoTaskMemGuard<T> {
+    fn new(ptr: *mut T) -> Self {
+        Self(ptr)
+    }
+
+    fn as_ptr(&self) -> *mut T {
+        self.0
+    }
+}
+
+#[cfg(windows)]
+impl<T> Drop for CoTaskMemGuard<T> {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                windows::Win32::System::Com::CoTaskMemFree(Some(self.0 as *const core::ffi::c_void));
+            }
+            self.0 = std::ptr::null_mut();
+        }
+    }
+}
+
+#[cfg(windows)]
+struct ComGuard {
+    needs_uninit: bool,
+}
+
+#[cfg(windows)]
+impl ComGuard {
+    fn new_multithreaded() -> Self {
+        unsafe {
+            use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
+            use windows::Win32::Foundation::{S_OK, S_FALSE, RPC_E_CHANGED_MODE};
+            let res = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let needs_uninit = (res == S_OK || res == S_FALSE) && res != RPC_E_CHANGED_MODE;
+            Self { needs_uninit }
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.needs_uninit {
+            unsafe {
+                windows::Win32::System::Com::CoUninitialize();
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
 fn run_wasapi_loopback() -> anyhow::Result<()> {
     use windows::Win32::Media::Audio::*;
     use windows::Win32::System::Com::*;
 
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+    // Initialize COM for this thread; balanced CoUninitialize guaranteed upon exit.
+    let _com_guard = ComGuard::new_multithreaded();
 
-        let enumerator: IMMDeviceEnumerator =
-            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
-                .map_err(|e| anyhow::anyhow!("CoCreateInstance MMDeviceEnumerator failed: {e}"))?;
+    let enumerator: IMMDeviceEnumerator =
+        unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
+            .map_err(|e| anyhow::anyhow!("CoCreateInstance MMDeviceEnumerator failed: {e}"))?;
 
-        let device: IMMDevice = enumerator
-            .GetDefaultAudioEndpoint(eRender, eConsole)
-            .map_err(|e| anyhow::anyhow!("GetDefaultAudioEndpoint failed: {e}"))?;
+    let device: IMMDevice = unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) }
+        .map_err(|e| anyhow::anyhow!("GetDefaultAudioEndpoint failed: {e}"))?;
 
-        let client: IAudioClient = device
-            .Activate(CLSCTX_ALL, None)
-            .map_err(|e| anyhow::anyhow!("Activate IAudioClient failed: {e}"))?;
+    let client: IAudioClient = unsafe { device.Activate(CLSCTX_ALL, None) }
+        .map_err(|e| anyhow::anyhow!("Activate IAudioClient failed: {e}"))?;
 
-        let format_ptr = client
-            .GetMixFormat()
-            .map_err(|e| anyhow::anyhow!("GetMixFormat failed: {e}"))?;
-        let format = &*format_ptr;
+    let format_ptr = unsafe { client.GetMixFormat() }
+        .map_err(|e| anyhow::anyhow!("GetMixFormat failed: {e}"))?;
+    if format_ptr.is_null() {
+        return Err(anyhow::anyhow!("GetMixFormat returned null pointer"));
+    }
 
-        let sample_rate = format.nSamplesPerSec;
-        let channels = format.nChannels;
-        let bits_per_sample = format.wBitsPerSample;
+    // Wrap format_ptr in RAII guard immediately.
+    let format_guard = CoTaskMemGuard::new(format_ptr);
+    let format = unsafe { &*format_guard.as_ptr() };
 
-        ACTIVE_SAMPLE_RATE.store(sample_rate, Ordering::SeqCst);
+    let sample_rate = format.nSamplesPerSec;
+    let channels = format.nChannels;
+    let bits_per_sample = format.wBitsPerSample;
 
-        const KSDATAFORMAT_SUBTYPE_IEEE_FLOAT: windows::core::GUID =
-            windows::core::GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71);
+    ACTIVE_SAMPLE_RATE.store(sample_rate, Ordering::SeqCst);
 
-        // Is it IEEE Float (tag 3 or extensible float)?
-        let is_float = if format.wFormatTag == 3 {
-            true
-        } else if format.wFormatTag == 0xFFFE {
-            let ext = &*(format_ptr as *const WAVEFORMATEXTENSIBLE);
-            let sub_format = std::ptr::addr_of!(ext.SubFormat).read_unaligned();
-            sub_format == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT
-        } else {
-            false
+    const KSDATAFORMAT_SUBTYPE_IEEE_FLOAT: windows::core::GUID =
+        windows::core::GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71);
+
+    // Is it IEEE Float (tag 3 or extensible float)?
+    let is_float = if format.wFormatTag == 3 {
+        true
+    } else if format.wFormatTag == 0xFFFE {
+        let ext = unsafe { &*(format_guard.as_ptr() as *const WAVEFORMATEXTENSIBLE) };
+        let sub_format = unsafe { std::ptr::addr_of!(ext.SubFormat).read_unaligned() };
+        sub_format == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT
+    } else {
+        false
+    };
+
+    // 100ns units -> 200ms buffer
+    let buffer_duration = 2_000_000i64;
+    let init_res = unsafe {
+        client.Initialize(
+            AUDCLNT_SHAREMODE_SHARED,
+            AUDCLNT_STREAMFLAGS_LOOPBACK,
+            buffer_duration,
+            0,
+            format_guard.as_ptr(),
+            None,
+        )
+    };
+
+    // WASAPI makes an internal copy of the format descriptor during Initialize.
+    // Free format_ptr immediately on both success and failure paths.
+    drop(format_guard);
+    init_res.map_err(|e| anyhow::anyhow!("IAudioClient.Initialize loopback failed: {e}"))?;
+
+    let capture_client: IAudioCaptureClient = unsafe { client.GetService() }
+        .map_err(|e| anyhow::anyhow!("GetService IAudioCaptureClient failed: {e}"))?;
+
+    unsafe { client.Start() }
+        .map_err(|e| anyhow::anyhow!("IAudioClient.Start failed: {e}"))?;
+
+    // Periodic 20ms silence chunk to inject when loopback produces 0 packets
+    let silence_frames = (sample_rate as usize * 20) / 1000;
+    let silence_bytes = silence_frames * 2 * 2; // stereo 16-bit
+    let silence_chunk = Arc::new(vec![0u8; silence_bytes]);
+
+    let mut last_packet_time = Instant::now();
+
+    while RUNNING.load(Ordering::SeqCst) {
+        let packet_size = match unsafe { capture_client.GetNextPacketSize() } {
+            Ok(sz) => sz,
+            Err(e) => {
+                eprintln!("[aircast-loopback] GetNextPacketSize error: {e}");
+                let _ = unsafe { client.Stop() };
+                return Err(anyhow::anyhow!("Audio device invalidated: {e}"));
+            }
         };
 
-        // 100ns units -> 200ms buffer
-        let buffer_duration = 2_000_000i64;
-        client
-            .Initialize(
-                AUDCLNT_SHAREMODE_SHARED,
-                AUDCLNT_STREAMFLAGS_LOOPBACK,
-                buffer_duration,
-                0,
-                format_ptr,
-                None,
-            )
-            .map_err(|e| anyhow::anyhow!("IAudioClient.Initialize loopback failed: {e}"))?;
-
-        let capture_client: IAudioCaptureClient = client
-            .GetService()
-            .map_err(|e| anyhow::anyhow!("GetService IAudioCaptureClient failed: {e}"))?;
-
-        client
-            .Start()
-            .map_err(|e| anyhow::anyhow!("IAudioClient.Start failed: {e}"))?;
-
-        // Periodic 20ms silence chunk to inject when loopback produces 0 packets
-        let silence_frames = (sample_rate as usize * 20) / 1000;
-        let silence_bytes = silence_frames * 2 * 2; // stereo 16-bit
-        let silence_chunk = Arc::new(vec![0u8; silence_bytes]);
-
-        let mut last_packet_time = Instant::now();
-
-        while RUNNING.load(Ordering::SeqCst) {
-            let packet_size = match capture_client.GetNextPacketSize() {
-                Ok(sz) => sz,
-                Err(e) => {
-                    eprintln!("[aircast-loopback] GetNextPacketSize error: {e}");
-                    let _ = client.Stop();
-                    CoTaskMemFree(Some(format_ptr as *const _));
-                    CoUninitialize();
-                    return Err(anyhow::anyhow!("Audio device invalidated: {e}"));
-                }
-            };
-
-            if packet_size == 0 {
-                // If silence for more than 40ms, inject silence frame to keep HTTP stream alive!
-                if last_packet_time.elapsed() >= Duration::from_millis(40) {
-                    let _ = SENDER.send(silence_chunk.clone());
-                    last_packet_time = Instant::now();
-                }
-                std::thread::sleep(Duration::from_millis(10));
-                continue;
+        if packet_size == 0 {
+            // If silence for more than 40ms, inject silence frame to keep HTTP stream alive!
+            if last_packet_time.elapsed() >= Duration::from_millis(40) {
+                let _ = SENDER.send(silence_chunk.clone());
+                last_packet_time = Instant::now();
             }
+            std::thread::sleep(Duration::from_millis(10));
+            continue;
+        }
 
-            // Read all available packets
-            let mut current_packet_size = packet_size;
-            while current_packet_size > 0 {
-                let mut data_ptr = std::ptr::null_mut();
-                let mut num_frames = 0u32;
-                let mut flags = 0u32;
+        // Read all available packets
+        let mut current_packet_size = packet_size;
+        while current_packet_size > 0 {
+            let mut data_ptr = std::ptr::null_mut();
+            let mut num_frames = 0u32;
+            let mut flags = 0u32;
 
-                if capture_client
-                    .GetBuffer(&mut data_ptr, &mut num_frames, &mut flags, None, None)
-                    .is_ok()
-                {
-                    if num_frames > 0 && !data_ptr.is_null() {
-                        let is_silent = (flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) != 0;
-                        let mut pcm_stereo_16 = Vec::with_capacity((num_frames as usize) * 4);
+            if unsafe {
+                capture_client.GetBuffer(&mut data_ptr, &mut num_frames, &mut flags, None, None)
+            }
+            .is_ok()
+            {
+                if num_frames > 0 && !data_ptr.is_null() {
+                    let is_silent = (flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) != 0;
+                    let mut pcm_stereo_16 = Vec::with_capacity((num_frames as usize) * 4);
 
-                        if is_silent {
-                            pcm_stereo_16.resize((num_frames as usize) * 4, 0);
-                        } else if is_float && bits_per_sample == 32 {
-                            let float_slice = std::slice::from_raw_parts(
+                    if is_silent {
+                        pcm_stereo_16.resize((num_frames as usize) * 4, 0);
+                    } else if is_float && bits_per_sample == 32 {
+                        let float_slice = unsafe {
+                            std::slice::from_raw_parts(
                                 data_ptr as *const f32,
                                 (num_frames as usize) * (channels as usize),
-                            );
-                            for frame in float_slice.chunks_exact(channels as usize) {
-                                let (left, right) = downmix_float_to_i16_stereo(frame, channels as usize);
-                                pcm_stereo_16.extend_from_slice(&left.to_le_bytes());
-                                pcm_stereo_16.extend_from_slice(&right.to_le_bytes());
-                            }
-                        } else if bits_per_sample == 16 {
-                            let i16_slice = std::slice::from_raw_parts(
+                            )
+                        };
+                        for frame in float_slice.chunks_exact(channels as usize) {
+                            let (left, right) = downmix_float_to_i16_stereo(frame, channels as usize);
+                            pcm_stereo_16.extend_from_slice(&left.to_le_bytes());
+                            pcm_stereo_16.extend_from_slice(&right.to_le_bytes());
+                        }
+                    } else if bits_per_sample == 16 {
+                        let i16_slice = unsafe {
+                            std::slice::from_raw_parts(
                                 data_ptr as *const i16,
                                 (num_frames as usize) * (channels as usize),
-                            );
-                            for frame in i16_slice.chunks_exact(channels as usize) {
-                                let (left, right) = downmix_i16_to_i16_stereo(frame, channels as usize);
-                                pcm_stereo_16.extend_from_slice(&left.to_le_bytes());
-                                pcm_stereo_16.extend_from_slice(&right.to_le_bytes());
-                            }
-                        }
-
-                        if !pcm_stereo_16.is_empty() {
-                            let _ = SENDER.send(Arc::new(pcm_stereo_16));
-                            last_packet_time = Instant::now();
+                            )
+                        };
+                        for frame in i16_slice.chunks_exact(channels as usize) {
+                            let (left, right) = downmix_i16_to_i16_stereo(frame, channels as usize);
+                            pcm_stereo_16.extend_from_slice(&left.to_le_bytes());
+                            pcm_stereo_16.extend_from_slice(&right.to_le_bytes());
                         }
                     }
 
-                    let _ = capture_client.ReleaseBuffer(num_frames);
+                    if !pcm_stereo_16.is_empty() {
+                        let _ = SENDER.send(Arc::new(pcm_stereo_16));
+                        last_packet_time = Instant::now();
+                    }
                 }
 
-                current_packet_size = capture_client.GetNextPacketSize().unwrap_or(0);
+                let _ = unsafe { capture_client.ReleaseBuffer(num_frames) };
             }
 
-            std::thread::sleep(Duration::from_millis(5));
+            current_packet_size = unsafe { capture_client.GetNextPacketSize() }.unwrap_or(0);
         }
 
-        let _ = client.Stop();
-        CoTaskMemFree(Some(format_ptr as *const _));
-        CoUninitialize();
+        std::thread::sleep(Duration::from_millis(5));
     }
 
+    let _ = unsafe { client.Stop() };
     Ok(())
 }

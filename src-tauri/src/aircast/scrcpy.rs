@@ -12,6 +12,16 @@ use std::os::windows::process::CommandExt;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 static SCRCPY_CHILD: Mutex<Option<(Child, u32)>> = Mutex::new(None);
+static SCRCPY_APP: Mutex<Option<AppHandle>> = Mutex::new(None);
+static SCRCPY_TARGET: Mutex<Option<String>> = Mutex::new(None);
+
+pub fn current_pid() -> Option<u32> {
+    SCRCPY_CHILD.lock().unwrap().as_ref().map(|(_, p)| *p)
+}
+
+pub fn current_target() -> Option<String> {
+    SCRCPY_TARGET.lock().unwrap().clone()
+}
 
 #[derive(Clone, serde::Serialize, Debug)]
 pub struct AdbDevice {
@@ -310,6 +320,8 @@ pub fn start_scrcpy(app: &AppHandle, target_ip_or_serial: Option<String>) -> any
 
     let mut lock = SCRCPY_CHILD.lock().unwrap();
     *lock = Some((child, pid));
+    *SCRCPY_APP.lock().unwrap() = Some(app.clone());
+    *SCRCPY_TARGET.lock().unwrap() = serial_target.clone();
 
     // Monitor Scrcpy child process so UI state and embed PID reset immediately on termination
     let app_watcher = app.clone();
@@ -327,6 +339,8 @@ pub fn start_scrcpy(app: &AppHandle, target_ip_or_serial: Option<String>) -> any
                         Ok(Some(status)) => {
                             eprintln!("[scrcpy] Process {pid} terminated: {status}");
                             *lock = None;
+                            let _ = SCRCPY_APP.lock().unwrap().take();
+                            let _ = SCRCPY_TARGET.lock().unwrap().take();
                             #[cfg(windows)]
                             if crate::embed::engine_pid() == pid {
                                 crate::embed::set_engine_pid(0);
@@ -338,6 +352,8 @@ pub fn start_scrcpy(app: &AppHandle, target_ip_or_serial: Option<String>) -> any
                         Err(e) => {
                             eprintln!("[scrcpy] Supervisor error: {e}");
                             *lock = None;
+                            let _ = SCRCPY_APP.lock().unwrap().take();
+                            let _ = SCRCPY_TARGET.lock().unwrap().take();
                             #[cfg(windows)]
                             if crate::embed::engine_pid() == pid {
                                 crate::embed::set_engine_pid(0);
@@ -356,8 +372,14 @@ pub fn start_scrcpy(app: &AppHandle, target_ip_or_serial: Option<String>) -> any
     Ok(())
 }
 
-/// Stop the running Scrcpy process.
+/// Stop the running Scrcpy process and emit mirror://ended.
 pub fn stop_scrcpy() {
+    let app = SCRCPY_APP
+        .lock()
+        .unwrap()
+        .take()
+        .or_else(crate::discovery::app_handle);
+    let _ = SCRCPY_TARGET.lock().unwrap().take();
     let taken = {
         let mut lock = SCRCPY_CHILD.lock().unwrap();
         lock.take()
@@ -368,6 +390,9 @@ pub fn stop_scrcpy() {
         let _ = child.wait();
         #[cfg(windows)]
         crate::embed::set_engine_pid(0);
+        if let Some(ref app) = app {
+            let _ = app.emit("mirror://ended", ());
+        }
     }
 }
 

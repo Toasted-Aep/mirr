@@ -12,18 +12,15 @@
       {
         "label": "main",
         "title": "Mirr",
-        "width": 1180,
-        "height": 760,
-        "minWidth": 920,
-        "minHeight": 620,
+        "width": 400,
+        "height": 300,
+        "minWidth": 320,
+        "minHeight": 240,
         "resizable": true,
         "decorations": false,
-        "transparent": true,
-        "shadow": true,
-        "windowEffects": {
-          "effects": ["acrylic"],
-          "state": "active"
-        }
+        "center": true,
+        "backgroundColor": "#000000",
+        "shadow": true
       }
     ],
     "security": {
@@ -32,7 +29,17 @@
   },
   "bundle": {
     "active": true,
-    "targets": ["msi", "nsis"],
+    "targets": ["nsis"],
+    "publisher": "Toasted-Aep",
+    "homepage": "https://github.com/Toasted-Aep/mirr",
+    "license": "MIT",
+    "copyright": "Copyright (c) 2026 Toasted-Aep",
+    "category": "Utility",
+    "shortDescription": "Your iPhone's screen and music on your Windows PC",
+    "resources": {
+      "../LICENSE": "LICENSE.txt",
+      "../THIRD-PARTY-LICENSES.txt": "THIRD-PARTY-LICENSES.txt"
+    },
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",

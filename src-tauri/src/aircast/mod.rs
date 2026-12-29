@@ -45,6 +45,7 @@ pub fn start_aircast(app: &AppHandle, target_ip: &str) -> anyhow::Result<()> {
 pub fn stop_aircast() {
     cast_sender::stop_cast();
     airconnect::stop_airconnect();
+    dial::stop_ssdp_listener();
 }
 
 pub fn aircast_state() -> serde_json::Value {

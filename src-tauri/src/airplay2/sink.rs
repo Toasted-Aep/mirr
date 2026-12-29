@@ -95,6 +95,7 @@ impl WasapiSink {
         let step = rate_in as f64 / dev_sample_rate as f64;
         let mut prev_frame = [0i16; 8];
         let mut next_frame = [0i16; 8];
+        let mut smoothed_gain = crate::audio::app_volume_gain();
 
         let stream = match sample_format {
             cpal::SampleFormat::F32 => {
@@ -122,8 +123,16 @@ impl WasapiSink {
 
                         let frames = data.len() / dev_channels.max(1);
                         let same_rate = rate_in == dev_sample_rate;
+                        let target_gain = crate::audio::app_volume_gain();
 
                         for f in 0..frames {
+                            smoothed_gain += (target_gain - smoothed_gain) * 0.015;
+                            let gain = if (target_gain - smoothed_gain).abs() < 0.0005 {
+                                smoothed_gain = target_gain;
+                                target_gain
+                            } else {
+                                smoothed_gain
+                            };
                             let mut in_frame = [0i16; 8];
                             if same_rate {
                                 for ch in 0..in_ch.min(8) {
@@ -215,6 +224,11 @@ impl WasapiSink {
                                     }
                                 }
                             }
+                            if (gain - 1.0).abs() > 0.0001 {
+                                for ch in 0..dev_channels {
+                                    data[base + ch] *= gain;
+                                }
+                            }
                         }
 
                         cvar.notify_one();
@@ -248,8 +262,16 @@ impl WasapiSink {
 
                         let frames = data.len() / dev_channels.max(1);
                         let same_rate = rate_in == dev_sample_rate;
+                        let target_gain = crate::audio::app_volume_gain();
 
                         for f in 0..frames {
+                            smoothed_gain += (target_gain - smoothed_gain) * 0.015;
+                            let gain = if (target_gain - smoothed_gain).abs() < 0.0005 {
+                                smoothed_gain = target_gain;
+                                target_gain
+                            } else {
+                                smoothed_gain
+                            };
                             let mut in_frame = [0i16; 8];
                             if same_rate {
                                 for ch in 0..in_ch.min(8) {
@@ -340,6 +362,11 @@ impl WasapiSink {
                                     for ch in 8..dev_channels {
                                         data[base + ch] = 0;
                                     }
+                                }
+                            }
+                            if (gain - 1.0).abs() > 0.0001 {
+                                for ch in 0..dev_channels {
+                                    data[base + ch] = ((data[base + ch] as f32) * gain).clamp(-32768.0, 32767.0) as i16;
                                 }
                             }
                         }

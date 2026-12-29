@@ -20,7 +20,7 @@ use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Gdi::{CreateRoundRectRgn, SetWindowRgn};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetClassNameW, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId,
-    IsWindow, IsWindowVisible, MoveWindow, PostMessageW, SetParent, SetWindowLongPtrW,
+    GetClientRect, IsWindow, IsWindowVisible, MoveWindow, PostMessageW, SetParent, SetWindowLongPtrW,
     SetWindowPos, ShowWindow, GWL_EXSTYLE, GWL_STYLE, HWND_TOP, SWP_FRAMECHANGED, SWP_NOACTIVATE,
     SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_SHOWNA, WM_CLOSE, WS_CHILD, WS_CLIPSIBLINGS, WS_VISIBLE,
 };
@@ -213,11 +213,31 @@ pub fn ensure_watcher(app: AppHandle) {
             continue;
         };
         let target = *TARGET.lock().unwrap();
+        // GStreamer opens its window at the picture's own size, which is the
+        // last moment that size can be read off the window itself.
+        let (native_w, native_h) = client_size(child);
         match target {
             Some(rect) => {
                 if embed(&app, child, rect).is_ok() {
                     VIDEO_HWND.store(child.0 as isize, Ordering::SeqCst);
-                    let _ = app.emit("mirror://started", ());
+                    let is_scrcpy = crate::aircast::scrcpy::current_pid() == Some(pid)
+                        || crate::aircast::scrcpy::is_scrcpy_running();
+                    let engine = if is_scrcpy { "scrcpy" } else { "uxplay" };
+                    let target_device = if is_scrcpy {
+                        crate::aircast::scrcpy::current_target()
+                    } else {
+                        None
+                    };
+                    let _ = app.emit(
+                        "mirror://started",
+                        serde_json::json!({
+                            "engine": engine,
+                            "pid": pid,
+                            "target": target_device,
+                            "width": native_w,
+                            "height": native_h,
+                        }),
+                    );
                 }
             }
             None => {
@@ -229,6 +249,14 @@ pub fn ensure_watcher(app: AppHandle) {
             }
         }
     });
+}
+
+fn client_size(hwnd: HWND) -> (i32, i32) {
+    let mut r = windows::Win32::Foundation::RECT::default();
+    match unsafe { GetClientRect(hwnd, &mut r) } {
+        Ok(()) => (r.right - r.left, r.bottom - r.top),
+        Err(_) => (0, 0),
+    }
 }
 
 /// Find a visible window owned by `pid` with a real client area, preferring

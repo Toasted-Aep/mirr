@@ -1,7 +1,46 @@
 // Windows audio output device enumeration and default device change monitoring
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use tauri::{AppHandle, Emitter};
+
+/// Per-app volume stored in fixed-point hundredths of a percent (`0..=10000`, default `70.00%`).
+/// Controls ONLY Mirr's own audio output (AirPlay 2 `WasapiSink` gain + `uxplay.exe` per-session
+/// `ISimpleAudioVolume`), never Windows system master volume.
+static APP_VOLUME_PCT_X100: AtomicU32 = AtomicU32::new(7000);
+/// Local pause state for AirPlay 2 playback when toggled from the Mirr UI.
+static APP_PAUSED: AtomicBool = AtomicBool::new(false);
+
+pub fn app_volume_pct() -> f32 {
+    (APP_VOLUME_PCT_X100.load(Ordering::Relaxed) as f32) / 100.0
+}
+
+pub fn set_app_volume_pct_state(pct: f32) -> f32 {
+    let clamped = if pct.is_finite() {
+        pct.clamp(0.0, 100.0)
+    } else {
+        0.0
+    };
+    APP_VOLUME_PCT_X100.store((clamped * 100.0).round() as u32, Ordering::Relaxed);
+    clamped
+}
+
+/// Linear amplitude gain (`0.0..=1.0`) applied to Mirr's `WasapiSink` PCM output.
+/// Uses a smooth quadratic perceptual taper (`(pct/100)^2`) and returns `0.0` while paused.
+pub fn app_volume_gain() -> f32 {
+    if APP_PAUSED.load(Ordering::Relaxed) {
+        return 0.0;
+    }
+    let lin = (app_volume_pct() / 100.0).clamp(0.0, 1.0);
+    lin * lin
+}
+
+pub fn is_app_paused() -> bool {
+    APP_PAUSED.load(Ordering::Relaxed)
+}
+
+pub fn set_app_paused(paused: bool) {
+    APP_PAUSED.store(paused, Ordering::Relaxed);
+}
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -43,9 +82,9 @@ pub struct AudioDevice {
 mod win_audio {
     use super::{AudioDevice, SpatialCapabilities};
     use windows::core::{PCWSTR, PWSTR, Result, GUID};
-    use windows::Win32::Foundation::PROPERTYKEY;
+    use windows::Win32::Foundation::{PROPERTYKEY, RPC_E_CHANGED_MODE, S_OK, S_FALSE};
     use windows::Win32::Media::Audio::*;
-    use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
+    use windows::Win32::System::Com::StructuredStorage::{PropVariantClear, PROPVARIANT};
     use windows::Win32::System::Com::*;
     use windows::Win32::System::Registry::{
         RegCloseKey, RegEnumValueW, RegOpenKeyExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ,
@@ -75,12 +114,12 @@ mod win_audio {
     }
 
     // PKEY_Device_FriendlyName: {a45c254e-df1c-4efd-8020-67d146a850e0}, 14
-    const PKEY_DEVICE_FRIENDLY_NAME: PROPERTYKEY = PROPERTYKEY {
+    pub const PKEY_DEVICE_FRIENDLY_NAME: PROPERTYKEY = PROPERTYKEY {
         fmtid: GUID::from_u128(0xa45c254e_df1c_4efd_8020_67d146a850e0),
         pid: 14,
     };
     // PKEY_Device_DeviceDesc: {a45c254e-df1c-4efd-8020-67d146a850e0}, 2
-    const PKEY_DEVICE_DEVICE_DESC: PROPERTYKEY = PROPERTYKEY {
+    pub const PKEY_DEVICE_DEVICE_DESC: PROPERTYKEY = PROPERTYKEY {
         fmtid: GUID::from_u128(0xa45c254e_df1c_4efd_8020_67d146a850e0),
         pid: 2,
     };
@@ -99,18 +138,84 @@ mod win_audio {
         None
     }
 
+    /// RAII guard wrapping a COM PROPVARIANT.
+    /// Calls `PropVariantClear` on drop, preventing heap leaks.
+    pub struct PropVariantGuard(pub PROPVARIANT);
+
+    impl PropVariantGuard {
+        pub fn new() -> Self {
+            Self(PROPVARIANT::default())
+        }
+
+        pub fn to_string(&self) -> Option<String> {
+            propvariant_to_string(&self.0)
+        }
+    }
+
+    impl Drop for PropVariantGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = PropVariantClear(&mut self.0);
+            }
+        }
+    }
+
+    impl std::ops::Deref for PropVariantGuard {
+        type Target = PROPVARIANT;
+        fn deref(&self) -> &Self::Target {
+            &self.0
+        }
+    }
+
+    impl std::ops::DerefMut for PropVariantGuard {
+        fn deref_mut(&mut self) -> &mut Self::Target {
+            &mut self.0
+        }
+    }
+
+    /// RAII guard for COM initialization.
+    /// Balances `CoInitializeEx` with `CoUninitialize` when returning `S_OK` or `S_FALSE`.
+    /// Does NOT uninitialize when `RPC_E_CHANGED_MODE` is returned.
+    pub struct ComGuard {
+        should_uninit: bool,
+    }
+
+    impl ComGuard {
+        pub fn new() -> Self {
+            unsafe {
+                let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
+                let should_uninit = (hr == S_OK || hr == S_FALSE) && hr != RPC_E_CHANGED_MODE;
+                Self { should_uninit }
+            }
+        }
+
+        pub fn should_uninitialize(&self) -> bool {
+            self.should_uninit
+        }
+    }
+
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            if self.should_uninit {
+                unsafe {
+                    CoUninitialize();
+                }
+            }
+        }
+    }
+
     fn get_device_name(dev: &IMMDevice) -> Option<String> {
         unsafe {
             let store: IPropertyStore = dev.OpenPropertyStore(STGM_READ).ok()?;
-            if let Ok(pv) = store.GetValue(&PKEY_DEVICE_FRIENDLY_NAME) {
-                if let Some(s) = propvariant_to_string(&pv) {
+            if let Ok(pv) = store.GetValue(&PKEY_DEVICE_FRIENDLY_NAME).map(PropVariantGuard) {
+                if let Some(s) = pv.to_string() {
                     if !s.trim().is_empty() {
                         return Some(s);
                     }
                 }
             }
-            if let Ok(pv) = store.GetValue(&PKEY_DEVICE_DEVICE_DESC) {
-                if let Some(s) = propvariant_to_string(&pv) {
+            if let Ok(pv) = store.GetValue(&PKEY_DEVICE_DEVICE_DESC).map(PropVariantGuard) {
+                if let Some(s) = pv.to_string() {
                     if !s.trim().is_empty() {
                         return Some(s);
                     }
@@ -252,20 +357,14 @@ mod win_audio {
                     for i in 0..count {
                         let mut key = PROPERTYKEY::default();
                         if store.GetAt(i, &mut key).is_ok() {
-                            if let Ok(val) = store.GetValue(&key) {
-                                let vt = val.Anonymous.Anonymous.vt.0;
-                                if vt == 31 {
-                                    let pwsz = val.Anonymous.Anonymous.Anonymous.pwszVal;
-                                    if !pwsz.is_null() {
-                                        if let Ok(s) = pwsz.to_string() {
-                                            let s_lower = s.to_lowercase();
-                                            if s_lower.contains("dolby") || s_lower.contains("atmos") {
-                                                caps.is_dolby_atmos = true;
-                                                caps.is_spatial_supported = true;
-                                                caps.spatial_technology = "Dolby Atmos".to_string();
-                                                break;
-                                            }
-                                        }
+                            if let Ok(val) = store.GetValue(&key).map(PropVariantGuard) {
+                                if let Some(s) = val.to_string() {
+                                    let s_lower = s.to_lowercase();
+                                    if s_lower.contains("dolby") || s_lower.contains("atmos") {
+                                        caps.is_dolby_atmos = true;
+                                        caps.is_spatial_supported = true;
+                                        caps.spatial_technology = "Dolby Atmos".to_string();
+                                        break;
                                     }
                                 }
                             }
@@ -280,7 +379,7 @@ mod win_audio {
 
     pub fn get_spatial_capabilities(device_id: Option<&str>) -> SpatialCapabilities {
         unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let _com = ComGuard::new();
             let enumerator: Result<IMMDeviceEnumerator> =
                 CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL);
             let Ok(enumerator) = enumerator else {
@@ -336,7 +435,7 @@ mod win_audio {
     pub fn list_devices() -> Vec<AudioDevice> {
         let mut result = Vec::new();
         unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let _com = ComGuard::new();
             let enumerator: Result<IMMDeviceEnumerator> =
                 CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL);
             let Ok(enumerator) = enumerator else {
@@ -379,7 +478,7 @@ mod win_audio {
 
     pub fn get_default_device() -> Option<AudioDevice> {
         unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let _com = ComGuard::new();
             let enumerator: Result<IMMDeviceEnumerator> =
                 CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL);
             let enumerator = enumerator.ok()?;
@@ -398,87 +497,114 @@ mod win_audio {
         }
     }
 
-    pub fn get_volume(device_id: Option<&str>) -> Result<f32> {
-        unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-            let enumerator: Result<IMMDeviceEnumerator> =
-                CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL);
-            let enumerator = enumerator?;
-            let dev: IMMDevice = if let Some(id) = device_id {
-                if id == "default" || id.is_empty() {
-                    enumerator.GetDefaultAudioEndpoint(eRender, eConsole)?
-                } else {
-                    use windows::core::HSTRING;
-                    enumerator
-                        .GetDevice(&HSTRING::from(id))
-                        .or_else(|_| enumerator.GetDefaultAudioEndpoint(eRender, eConsole))?
-                }
-            } else {
-                enumerator.GetDefaultAudioEndpoint(eRender, eConsole)?
-            };
-
-            use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
-            let vol: IAudioEndpointVolume = dev.Activate(CLSCTX_ALL, None)?;
-            if let Ok(muted) = vol.GetMute() {
-                if muted.as_bool() {
-                    return Ok(0.0);
-                }
-            }
-            let level = vol.GetMasterVolumeLevelScalar()?;
-            Ok(level * 100.0)
-        }
+    pub fn get_volume(_device_id: Option<&str>) -> Result<f32> {
+        // Balance COM apartment initialization on the caller thread for contract parity,
+        // while returning Mirr's per-app volume without touching Windows system volume.
+        let _com = ComGuard::new();
+        Ok(super::app_volume_pct())
     }
 
     pub fn set_volume(pct: f32, device_id: Option<&str>) -> Result<()> {
+        let clamped_pct = super::set_app_volume_pct_state(pct);
+        let scalar = (clamped_pct / 100.0).clamp(0.0, 1.0);
+
         unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-            let enumerator: Result<IMMDeviceEnumerator> =
-                CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL);
-            let enumerator = enumerator?;
-            let dev: IMMDevice = if let Some(id) = device_id {
+            let _com = ComGuard::new();
+            // Only apply Windows per-process WASAPI session volume to the UxPlay sidecar PID
+            // (AirPlay 1). AirPlay 2 (`mirr.exe`) scales its own PCM directly in `WasapiSink`
+            // so we never double-attenuate `mirr.exe` and NEVER modify system master volume.
+            let uxplay_pid = crate::embed::engine_pid();
+            if uxplay_pid == 0 {
+                return Ok(());
+            }
+
+            let Ok(enumerator) = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) else {
+                return Ok(());
+            };
+            let dev_res: Result<IMMDevice> = if let Some(id) = device_id {
                 if id == "default" || id.is_empty() {
-                    enumerator.GetDefaultAudioEndpoint(eRender, eConsole)?
+                    enumerator.GetDefaultAudioEndpoint(eRender, eConsole)
                 } else {
                     use windows::core::HSTRING;
                     enumerator
                         .GetDevice(&HSTRING::from(id))
-                        .or_else(|_| enumerator.GetDefaultAudioEndpoint(eRender, eConsole))?
+                        .or_else(|_| enumerator.GetDefaultAudioEndpoint(eRender, eConsole))
                 }
             } else {
-                enumerator.GetDefaultAudioEndpoint(eRender, eConsole)?
+                enumerator.GetDefaultAudioEndpoint(eRender, eConsole)
+            };
+            let Ok(dev) = dev_res else {
+                return Ok(());
             };
 
-            use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
-            let vol: IAudioEndpointVolume = dev.Activate(CLSCTX_ALL, None)?;
-            let clamped = (pct / 100.0).clamp(0.0, 1.0);
-            vol.SetMasterVolumeLevelScalar(clamped, std::ptr::null())?;
-            // If setting volume > 0 and it was muted, unmute. If setting 0, mute.
-            if clamped > 0.0 {
-                if let Ok(muted) = vol.GetMute() {
-                    if muted.as_bool() {
-                        let _ = vol.SetMute(false, std::ptr::null());
+            let Ok(mgr) = dev.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) else {
+                return Ok(());
+            };
+            let Ok(session_enum) = mgr.GetSessionEnumerator() else {
+                return Ok(());
+            };
+            let Ok(count) = session_enum.GetCount() else {
+                return Ok(());
+            };
+            for i in 0..count {
+                if let Ok(ctrl) = session_enum.GetSession(i) {
+                    if let Ok(ctrl2) = windows::core::Interface::cast::<IAudioSessionControl2>(&ctrl) {
+                        if let Ok(pid) = ctrl2.GetProcessId() {
+                            if pid == uxplay_pid {
+                                if let Ok(simple_vol) = windows::core::Interface::cast::<ISimpleAudioVolume>(&ctrl) {
+                                    let _ = simple_vol.SetMasterVolume(scalar, std::ptr::null());
+                                    let _ = simple_vol.SetMute(scalar <= 0.0, std::ptr::null());
+                                }
+                            }
+                        }
                     }
                 }
-            } else {
-                let _ = vol.SetMute(true, std::ptr::null());
             }
             Ok(())
         }
     }
 }
 
+#[cfg(windows)]
+pub use win_audio::{ComGuard, PropVariantGuard};
+
+#[cfg(not(windows))]
+pub struct PropVariantGuard;
+
+#[cfg(not(windows))]
+impl PropVariantGuard {
+    pub fn new() -> Self { Self }
+    pub fn to_string(&self) -> Option<String> { None }
+}
+
+#[cfg(not(windows))]
+pub struct ComGuard;
+
+#[cfg(not(windows))]
+impl ComGuard {
+    pub fn new() -> Self { Self }
+    pub fn should_uninitialize(&self) -> bool { false }
+}
+
 pub fn get_volume(device_id: Option<&str>) -> Result<f32, String> {
     #[cfg(windows)]
     return win_audio::get_volume(device_id).map_err(|e| e.to_string());
     #[cfg(not(windows))]
-    Ok(70.0)
+    {
+        let _ = device_id;
+        Ok(app_volume_pct())
+    }
 }
 
 pub fn set_volume(pct: f32, device_id: Option<&str>) -> Result<(), String> {
     #[cfg(windows)]
     return win_audio::set_volume(pct, device_id).map_err(|e| e.to_string());
     #[cfg(not(windows))]
-    Ok(())
+    {
+        let _ = device_id;
+        set_app_volume_pct_state(pct);
+        Ok(())
+    }
 }
 
 pub fn list_devices() -> Vec<AudioDevice> {
@@ -529,6 +655,89 @@ pub fn find_dolby_atmos_device() -> Option<AudioDevice> {
     devs.into_iter().find(|d| d.is_dolby_atmos)
 }
 
+/// Resolve the active Windows audio endpoint ID from the current `EngineConfig`
+/// (honoring explicit device selection or `prefer_dolby_atmos`).
+pub fn effective_audio_device_id() -> Option<String> {
+    let cfg = crate::engines::get_config();
+    let (dev, _) = get_effective_audio_device(&cfg.audio_output_device, cfg.prefer_dolby_atmos);
+    dev.map(|d| d.id)
+}
+
+#[derive(Default)]
+pub struct IphoneVolumeTracker {
+    last_db: Option<f32>,
+}
+
+impl IphoneVolumeTracker {
+    pub fn reset(&mut self) {
+        self.last_db = None;
+    }
+
+    /// Translate an incoming AirPlay `volume: <db>` update into a discrete PC
+    /// master volume adjustment (`+/- step`), suppressing only the initial
+    /// session handshake value and supporting repeated presses at 0.0 / -30 / -144 dB.
+    pub fn compute_next_volume(&mut self, db: f32, current_pc_vol: f32, step: u32) -> Option<f32> {
+        if !db.is_finite() {
+            return None;
+        }
+        let step_f = step.clamp(1, 50) as f32;
+        match self.last_db {
+            None => {
+                self.last_db = Some(db);
+                None
+            }
+            Some(prev) => {
+                let dir = if db > prev + 0.05 {
+                    1.0
+                } else if db < prev - 0.05 {
+                    -1.0
+                } else if db >= -0.05 {
+                    // Repeated Volume Up press while iPhone is already at max (0 dB)
+                    1.0
+                } else if db <= -29.95 {
+                    // Repeated Volume Down press while iPhone is already at min/mute (-30 or -144 dB)
+                    -1.0
+                } else {
+                    return None;
+                };
+                self.last_db = Some(db);
+                Some((current_pc_vol + dir * step_f).clamp(0.0, 100.0).round())
+            }
+        }
+    }
+}
+
+static IPHONE_VOL_TRACKER: once_cell::sync::Lazy<std::sync::Mutex<IphoneVolumeTracker>> =
+    once_cell::sync::Lazy::new(|| std::sync::Mutex::new(IphoneVolumeTracker::default()));
+
+/// Reset iPhone volume delta tracking when a new AirPlay / AirPlay 2 session starts.
+pub fn reset_iphone_volume_session() {
+    IPHONE_VOL_TRACKER.lock().unwrap().reset();
+}
+
+/// Apply an iPhone hardware volume button press (`db` from AirPlay 1/2) to the
+/// active PC playback endpoint using `EngineConfig::iphone_volume_step`.
+pub fn apply_iphone_volume_db(app: &AppHandle, db: f32) {
+    let dev_id = effective_audio_device_id();
+    let current_vol = get_volume(dev_id.as_deref()).unwrap_or(50.0);
+    let step = crate::engines::get_config().iphone_volume_step;
+    let next_vol = {
+        let mut tracker = IPHONE_VOL_TRACKER.lock().unwrap();
+        tracker.compute_next_volume(db, current_vol, step)
+    };
+    if let Some(target_vol) = next_vol {
+        let _ = set_volume(target_vol, dev_id.as_deref());
+        let _ = app.emit(
+            "audio://volume-changed",
+            serde_json::json!({ "volume": target_vol }),
+        );
+        let _ = app.emit(
+            "airplay2://volume",
+            serde_json::json!({ "db": db, "percent": target_vol / 100.0 }),
+        );
+    }
+}
+
 pub fn get_effective_audio_device(
     configured_device: &str,
     prefer_dolby_atmos: bool,
@@ -577,6 +786,9 @@ pub fn ensure_watcher(app: AppHandle) {
     }
 
     std::thread::spawn(move || {
+        #[cfg(windows)]
+        let _watcher_com = win_audio::ComGuard::new();
+
         let mut last_default_id: Option<String> = None;
         let mut last_device_ids: Vec<String> = Vec::new();
         let mut last_volume: f32 = -1.0;
@@ -589,12 +801,17 @@ pub fn ensure_watcher(app: AppHandle) {
                 break;
             }
 
-            // Poll current volume to notify frontend if system volume changes
-            if let Ok(vol) = get_volume(None) {
-                if (vol - last_volume).abs() >= 0.5 {
-                    last_volume = vol;
-                    let _ = app.emit("audio://volume-changed", serde_json::json!({ "volume": vol }));
-                }
+            // Keep UxPlay sidecar per-process session volume synced with Mirr's app volume
+            // (never polls or modifies Windows system master volume).
+            let poll_dev_id = effective_audio_device_id();
+            let cur_app_vol = app_volume_pct();
+            #[cfg(windows)]
+            if crate::embed::engine_pid() != 0 {
+                let _ = win_audio::set_volume(cur_app_vol, poll_dev_id.as_deref());
+            }
+            if (cur_app_vol - last_volume).abs() >= 0.5 {
+                last_volume = cur_app_vol;
+                let _ = app.emit("audio://volume-changed", serde_json::json!({ "volume": cur_app_vol }));
             }
 
             let current_default = get_default_device();
@@ -835,5 +1052,187 @@ mod tests {
         let (eff_dev_nopref, _) = get_effective_audio_device("default", false);
         let def_dev = get_default_device();
         assert_eq!(eff_dev_nopref.map(|d| d.id), def_dev.map(|d| d.id));
+    }
+
+    #[test]
+    fn test_iphone_volume_tracker_increments_and_bounds() {
+        let mut tracker = IphoneVolumeTracker::default();
+
+        // Initial session handshake packet must establish baseline without changing PC volume
+        assert_eq!(tracker.compute_next_volume(-15.0, 40.0, 5), None);
+
+        // Volume Up button press increments by default step 5
+        assert_eq!(tracker.compute_next_volume(-13.125, 40.0, 5), Some(45.0));
+
+        // Duplicate intermediate dB packet causes no spurious jump
+        assert_eq!(tracker.compute_next_volume(-13.125, 45.0, 5), None);
+
+        // Volume Down button press decrements by default step 5
+        assert_eq!(tracker.compute_next_volume(-15.0, 45.0, 5), Some(40.0));
+
+        // Custom modifier step (e.g. 12)
+        assert_eq!(tracker.compute_next_volume(-10.0, 40.0, 12), Some(52.0));
+
+        // Clamped repeats at max (0.0 dB) still step up until 100
+        assert_eq!(tracker.compute_next_volume(0.0, 92.0, 5), Some(97.0));
+        assert_eq!(tracker.compute_next_volume(0.0, 97.0, 5), Some(100.0));
+
+        // Clamped repeats at min / mute (-30 / -144 dB) still step down until 0
+        assert_eq!(tracker.compute_next_volume(-30.0, 8.0, 5), Some(3.0));
+        assert_eq!(tracker.compute_next_volume(-144.0, 3.0, 5), Some(0.0));
+        assert_eq!(tracker.compute_next_volume(-144.0, 0.0, 5), Some(0.0));
+
+        // Reset forgets baseline
+        tracker.reset();
+        assert_eq!(tracker.compute_next_volume(-12.0, 50.0, 5), None);
+    }
+
+    #[test]
+    fn test_propvariant_guard_clears_on_drop() {
+        #[cfg(windows)]
+        {
+            let guard = win_audio::PropVariantGuard::new();
+            assert_eq!(guard.to_string(), None);
+            drop(guard);
+        }
+    }
+
+    #[test]
+    fn test_propvariant_guard_live_device_properties() {
+        #[cfg(windows)]
+        unsafe {
+            use windows::Win32::System::Com::*;
+            use windows::Win32::Media::Audio::*;
+            let _com = win_audio::ComGuard::new();
+            let enumerator: windows::core::Result<IMMDeviceEnumerator> =
+                CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL);
+            if let Ok(enumerator) = enumerator {
+                if let Ok(dev) = enumerator.GetDefaultAudioEndpoint(eRender, eConsole) {
+                    if let Ok(store) = dev.OpenPropertyStore(STGM_READ) {
+                        let pv_res = store.GetValue(&win_audio::PKEY_DEVICE_FRIENDLY_NAME).map(win_audio::PropVariantGuard);
+                        if let Ok(pv) = pv_res {
+                            let name = pv.to_string();
+                            assert!(name.is_some());
+                            drop(pv);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_com_guard_balances_fresh_thread() {
+        #[cfg(windows)]
+        {
+            let handle = std::thread::spawn(|| {
+                let guard = win_audio::ComGuard::new();
+                assert!(guard.should_uninitialize(), "Fresh thread must initialize COM with S_OK");
+                drop(guard);
+
+                // Subsequent initialization must succeed again as S_OK because previous guard uninitialized it
+                let guard2 = win_audio::ComGuard::new();
+                assert!(guard2.should_uninitialize(), "Second guard must re-initialize with S_OK");
+                drop(guard2);
+            });
+            handle.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn test_com_guard_nested_mta_returns_s_false_and_balances() {
+        #[cfg(windows)]
+        {
+            let handle = std::thread::spawn(|| {
+                let outer = win_audio::ComGuard::new();
+                assert!(outer.should_uninitialize(), "Outer guard got S_OK");
+                let inner = win_audio::ComGuard::new();
+                assert!(inner.should_uninitialize(), "Inner guard got S_FALSE (still balanced)");
+                drop(inner);
+                drop(outer);
+            });
+            handle.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn test_com_guard_sta_preservation() {
+        #[cfg(windows)]
+        {
+            let handle = std::thread::spawn(|| {
+                unsafe {
+                    use windows::Win32::System::Com::*;
+                    // Pre-initialize thread as STA (Apartment threaded)
+                    let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+                    assert!(hr.is_ok());
+
+                    // ComGuard requesting MTA must receive RPC_E_CHANGED_MODE
+                    let guard = win_audio::ComGuard::new();
+                    assert!(!guard.should_uninitialize(), "Guard must NOT uninitialize when RPC_E_CHANGED_MODE");
+                    drop(guard);
+
+                    // Thread must still be valid STA apartment
+                    CoUninitialize();
+                }
+            });
+            handle.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn test_com_guard_early_return_unwinds_correctly() {
+        #[cfg(windows)]
+        {
+            fn early_err_helper() -> windows::core::Result<()> {
+                let _com = win_audio::ComGuard::new();
+                windows::core::Result::Err(windows::core::Error::from(windows::Win32::Foundation::E_FAIL))?;
+                Ok(())
+            }
+
+            let handle = std::thread::spawn(|| {
+                let res = early_err_helper();
+                assert!(res.is_err());
+
+                // Verify COM apartment was properly uninitialized by checking that a fresh CoInitializeEx yields S_OK
+                unsafe {
+                    use windows::Win32::System::Com::*;
+                    use windows::Win32::Foundation::S_OK;
+                    let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
+                    assert_eq!(hr, S_OK, "COM must have been uninitialized after early error return");
+                    CoUninitialize();
+                }
+            });
+            handle.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn test_app_volume_and_pause_gain_controls_app_only() {
+        let prev = app_volume_pct();
+        let prev_paused = is_app_paused();
+
+        set_app_paused(false);
+        assert_eq!(set_app_volume_pct_state(0.0), 0.0);
+        assert_eq!(app_volume_gain(), 0.0);
+
+        assert_eq!(set_app_volume_pct_state(50.0), 50.0);
+        assert!((app_volume_gain() - 0.25).abs() < 1e-4);
+
+        assert_eq!(set_app_volume_pct_state(100.0), 100.0);
+        assert!((app_volume_gain() - 1.0).abs() < 1e-4);
+
+        // Pausing immediately silences Mirr audio output without altering stored app volume
+        set_app_paused(true);
+        assert_eq!(app_volume_gain(), 0.0);
+        assert_eq!(app_volume_pct(), 100.0);
+
+        // NaN and out-of-range values clamp cleanly
+        set_app_paused(false);
+        assert_eq!(set_app_volume_pct_state(f32::NAN), 0.0);
+        assert_eq!(set_app_volume_pct_state(150.0), 100.0);
+
+        // Restore prior state
+        set_app_volume_pct_state(prev);
+        set_app_paused(prev_paused);
     }
 }

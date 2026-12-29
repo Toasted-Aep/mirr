@@ -46,7 +46,7 @@ pub struct AdversarialEngineConfig {
     pub auto_switch_audio_output: bool,
     #[serde(default = "default_true")]
     pub prefer_dolby_atmos: bool,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub show_transport_controls: bool,
     #[serde(default = "default_receiver_mode")]
     pub receiver_mode: String,
@@ -63,7 +63,7 @@ impl Default for AdversarialEngineConfig {
             audio_output_device: "default".to_string(),
             auto_switch_audio_output: true,
             prefer_dolby_atmos: true,
-            show_transport_controls: false,
+            show_transport_controls: true,
             receiver_mode: "dual".to_string(),
         }
     }
@@ -159,7 +159,7 @@ fn test_adversarial_deser_vsync_omitted_completely() {
     let cfg = res.unwrap();
     assert!(cfg.vsync, "Omitted vsync MUST default to true for real-time playback");
     assert!(cfg.prefer_dolby_atmos, "Omitted preferDolbyAtmos MUST default to true");
-    assert!(!cfg.show_transport_controls, "Omitted showTransportControls MUST default to false");
+    assert!(cfg.show_transport_controls, "Omitted showTransportControls MUST default to true");
     assert_eq!(cfg.receiver_mode, "dual", "Omitted receiverMode MUST default to 'dual'");
 }
 

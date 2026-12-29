@@ -17,7 +17,7 @@
 //! the self-signed-TLS ("https") variant for parity with the mobile apps.
 
 use axum::{
-    body::Bytes,
+    body::Body,
     extract::{ConnectInfo, DefaultBodyLimit, Query},
     routing::{get, post},
     Json, Router,
@@ -28,13 +28,35 @@ use serde_json::json;
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
+use tokio_util::io::StreamReader;
 
 const MULTICAST_ADDR: Ipv4Addr = Ipv4Addr::new(224, 0, 0, 167);
 const PORT: u16 = 53317;
 const PROTOCOL_VERSION: &str = "2.1";
+pub const DEFAULT_SESSION_TTL: Duration = Duration::from_secs(60);
+
+static ACTIVE_PORT: AtomicU16 = AtomicU16::new(PORT);
+static PORT_COLLIDED: AtomicBool = AtomicBool::new(false);
+
+pub fn active_port() -> u16 {
+    ACTIVE_PORT.load(Ordering::Relaxed)
+}
+
+pub fn is_port_collided() -> bool {
+    PORT_COLLIDED.load(Ordering::Relaxed)
+}
+
+pub fn port_collision_status() -> &'static str {
+    if is_port_collided() {
+        "collided"
+    } else {
+        "ok"
+    }
+}
 
 static APP: OnceCell<AppHandle> = OnceCell::new();
 static PEERS: Lazy<Mutex<HashMap<String, Peer>>> = Lazy::new(|| Mutex::new(HashMap::new()));
@@ -74,11 +96,29 @@ struct DeviceInfo {
     announce: bool,
 }
 
-struct Session {
-    dir: PathBuf,
-    sender: String,
+pub struct Session {
+    pub dir: PathBuf,
+    pub sender: String,
+    pub created_at: Instant,
+    pub ttl: Duration,
     /// fileId -> (token, fileName)
-    files: HashMap<String, (String, String)>,
+    pub files: HashMap<String, (String, String)>,
+}
+
+impl Session {
+    pub fn new(dir: PathBuf, sender: String, files: HashMap<String, (String, String)>) -> Self {
+        Self {
+            dir,
+            sender,
+            created_at: Instant::now(),
+            ttl: DEFAULT_SESSION_TTL,
+            files,
+        }
+    }
+
+    pub fn is_expired(&self) -> bool {
+        self.created_at.elapsed() > self.ttl
+    }
 }
 
 pub fn device_alias() -> String {
@@ -106,6 +146,15 @@ pub fn peers() -> Vec<Peer> {
     v
 }
 
+pub async fn run_session_reaper() {
+    let mut interval = tokio::time::interval(Duration::from_secs(10));
+    loop {
+        interval.tick().await;
+        let mut sessions = SESSIONS.lock().unwrap();
+        sessions.retain(|_, s| !s.is_expired());
+    }
+}
+
 /// Boot the LocalSend subsystem: store the app handle, then run the multicast
 /// announcer/listener and the HTTP receive server on Tauri's async runtime.
 pub fn start(app: AppHandle) {
@@ -120,6 +169,9 @@ pub fn start(app: AppHandle) {
             eprintln!("[localsend] multicast error: {e}");
         }
     });
+    tauri::async_runtime::spawn(async {
+        run_session_reaper().await;
+    });
 }
 
 fn self_info() -> DeviceInfo {
@@ -129,7 +181,7 @@ fn self_info() -> DeviceInfo {
         device_model: Some("Windows".to_string()),
         device_type: Some("desktop".to_string()),
         fingerprint: FINGERPRINT.clone(),
-        port: PORT,
+        port: active_port(),
         protocol: "http".to_string(),
         download: false,
         announce: false,
@@ -302,8 +354,45 @@ async fn run_http_server() -> anyhow::Result<()> {
             post(upload_handler).layer(DefaultBodyLimit::disable()),
         );
 
-    let addr = SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), PORT);
-    let listener = tokio::net::TcpListener::bind(addr).await?;
+    let primary_addr = SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), PORT);
+    let (listener, active_p) = match tokio::net::TcpListener::bind(primary_addr).await {
+        Ok(l) => {
+            PORT_COLLIDED.store(false, Ordering::SeqCst);
+            ACTIVE_PORT.store(PORT, Ordering::SeqCst);
+            (l, PORT)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+            PORT_COLLIDED.store(true, Ordering::SeqCst);
+            eprintln!("[localsend] Port {PORT} collision detected: {e}");
+
+            if let Some(app_handle) = APP.get() {
+                let _ = app_handle.emit(
+                    "localsend://error",
+                    json!({
+                        "port": PORT,
+                        "error": "address in use",
+                        "message": "LocalSend port 53317 occupied by existing process"
+                    }),
+                );
+            }
+
+            let fallback_ports = [53318, 53319, 53320];
+            let mut bound = None;
+            for fb in fallback_ports {
+                let fb_addr = SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), fb);
+                if let Ok(l) = tokio::net::TcpListener::bind(fb_addr).await {
+                    eprintln!("[localsend] Bound to fallback port {fb}");
+                    ACTIVE_PORT.store(fb, Ordering::SeqCst);
+                    bound = Some((l, fb));
+                    break;
+                }
+            }
+            bound.ok_or_else(|| anyhow::anyhow!("All LocalSend ports (53317-53320) occupied"))?
+        }
+        Err(e) => return Err(e.into()),
+    };
+
+    println!("[localsend] HTTP server listening on port {active_p}");
     axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
@@ -368,7 +457,7 @@ async fn prepare_handler(
     SESSIONS
         .lock()
         .unwrap()
-        .insert(session_id.clone(), Session { dir, sender, files });
+        .insert(session_id.clone(), Session::new(dir, sender, files));
 
     Json(json!({ "sessionId": session_id, "files": tokens }))
 }
@@ -384,13 +473,19 @@ struct UploadParams {
 
 async fn upload_handler(
     Query(p): Query<UploadParams>,
-    body: Bytes,
+    body: Body,
 ) -> Result<Json<serde_json::Value>, axum::http::StatusCode> {
-    let (path, sender) = {
+    let (target_path, sender) = {
         let mut sessions = SESSIONS.lock().unwrap();
         let session = sessions
             .get_mut(&p.session_id)
             .ok_or(axum::http::StatusCode::FORBIDDEN)?;
+
+        if session.is_expired() {
+            sessions.remove(&p.session_id);
+            return Err(axum::http::StatusCode::FORBIDDEN);
+        }
+
         let valid = session
             .files
             .get(&p.file_id)
@@ -398,34 +493,69 @@ async fn upload_handler(
         if !valid {
             return Err(axum::http::StatusCode::FORBIDDEN);
         }
+
         let (_, name) = session.files.remove(&p.file_id).unwrap();
         let sender = session.sender.clone();
-        let target = unique_path(&session.dir, &sanitize(&name));
-        if session.files.is_empty() {
-            sessions.remove(&p.session_id);
-        }
+        let target = unique_path(&session.dir, &sanitize_filename(&name));
         (target, sender)
     };
 
-    tokio::fs::write(&path, &body)
+    let part_path = PathBuf::from(format!("{}.part", target_path.display()));
+
+    let body_stream = body.into_data_stream();
+    let io_stream = tokio_stream::StreamExt::map(body_stream, |res| {
+        res.map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))
+    });
+    let mut body_reader = StreamReader::new(io_stream);
+
+    let mut file = tokio::fs::File::create(&part_path)
         .await
         .map_err(|_| axum::http::StatusCode::INTERNAL_SERVER_ERROR)?;
 
+    let copy_result = tokio::io::copy(&mut body_reader, &mut file).await;
+    drop(file);
+
+    let bytes_written = match copy_result {
+        Ok(n) => n,
+        Err(e) => {
+            eprintln!("[localsend] upload copy error: {e}");
+            let _ = tokio::fs::remove_file(&part_path).await;
+            return Err(axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+        }
+    };
+
+    if let Err(e) = tokio::fs::rename(&part_path, &target_path).await {
+        eprintln!("[localsend] upload rename error: {e}");
+        let _ = tokio::fs::remove_file(&part_path).await;
+        return Err(axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    // Prune session if all files completed
+    {
+        let mut sessions = SESSIONS.lock().unwrap();
+        if let Some(session) = sessions.get(&p.session_id) {
+            if session.files.is_empty() {
+                sessions.remove(&p.session_id);
+            }
+        }
+    }
+
     if let Some(app) = APP.get() {
-        let fname = path
+        let fname = target_path
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_default();
         let _ = app.emit(
             "localsend://received",
             json!({
-                "path": path.to_string_lossy(),
+                "path": target_path.to_string_lossy(),
                 "name": fname,
-                "size": body.len(),
+                "size": bytes_written,
                 "from": sender,
             }),
         );
     }
+
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -488,24 +618,17 @@ fn dirs_downloads() -> PathBuf {
     std::env::temp_dir()
 }
 
-fn sanitize(name: &str) -> String {
-    let cleaned: String = name
-        .chars()
-        .map(|c| {
-            if "\\/:*?\"<>|".contains(c) || c.is_control() {
-                '_'
-            } else {
-                c
-            }
-        })
-        .collect();
-    let trimmed = cleaned.trim().trim_matches('.');
+pub fn sanitize_filename(name: &str) -> String {
+    let mut clean = name.replace(['\\', '/', ':', '*', '?', '"', '<', '>', '|'], "_");
+    clean = clean.replace("..", "_");
+    let trimmed = clean.trim_matches(|c: char| c.is_whitespace() || c == '.' || c == '_');
     if trimmed.is_empty() {
-        "received_file".to_string()
+        "file".to_string()
     } else {
         trimmed.to_string()
     }
 }
+
 
 /// Avoid silently overwriting an existing file in Downloads\Mirr when receiving
 /// duplicate filenames (e.g. `IMG_0001.JPG` -> `IMG_0001 (1).JPG`).

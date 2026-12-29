@@ -12,8 +12,13 @@ use tauri::{AppHandle, Emitter};
 use std::collections::HashSet;
 
 static RUNNING: AtomicBool = AtomicBool::new(false);
+static SSDP_HANDLE: Mutex<Option<std::thread::JoinHandle<()>>> = Mutex::new(None);
 static DIAL_UUID: Lazy<String> = Lazy::new(|| uuid::Uuid::new_v4().to_string());
 static RUNNING_APPS: Lazy<Mutex<HashSet<String>>> = Lazy::new(|| Mutex::new(HashSet::new()));
+
+pub fn is_running() -> bool {
+    RUNNING.load(Ordering::SeqCst)
+}
 
 pub fn dial_uuid() -> &'static str {
     &*DIAL_UUID
@@ -191,13 +196,27 @@ CONFIGID.UPNP.ORG: 1\r\n\
     )
 }
 
+pub fn stop_ssdp_listener() {
+    if !RUNNING.swap(false, Ordering::SeqCst) {
+        return;
+    }
+
+    if let Ok(wake_sock) = std::net::UdpSocket::bind("127.0.0.1:0") {
+        let _ = wake_sock.send_to(b"STOP", "127.0.0.1:1900");
+    }
+
+    if let Some(handle) = SSDP_HANDLE.lock().unwrap().take() {
+        let _ = handle.join();
+    }
+}
+
 /// Start SSDP multicast listener for DIAL and DLNA on UDP 239.255.255.250:1900.
 pub fn start_ssdp_listener() {
     if RUNNING.swap(true, Ordering::SeqCst) {
         return;
     }
 
-    std::thread::Builder::new()
+    let handle = std::thread::Builder::new()
         .name("ssdp-dial".to_string())
         .spawn(move || {
             let socket = match socket2::Socket::new(
@@ -208,6 +227,7 @@ pub fn start_ssdp_listener() {
                 Ok(s) => s,
                 Err(e) => {
                     eprintln!("[ssdp-dial] Failed to create socket: {e}");
+                    RUNNING.store(false, Ordering::SeqCst);
                     return;
                 }
             };
@@ -217,6 +237,7 @@ pub fn start_ssdp_listener() {
             let bind_addr: SocketAddr = "0.0.0.0:1900".parse().unwrap();
             if let Err(e) = socket.bind(&bind_addr.into()) {
                 eprintln!("[ssdp-dial] Failed to bind 0.0.0.0:1900: {e}");
+                RUNNING.store(false, Ordering::SeqCst);
                 return;
             }
 
@@ -227,6 +248,7 @@ pub fn start_ssdp_listener() {
             }
 
             let std_socket: std::net::UdpSocket = socket.into();
+            let _ = std_socket.set_read_timeout(Some(std::time::Duration::from_millis(200)));
             let mut buf = [0u8; 2048];
 
             while RUNNING.load(Ordering::SeqCst) {
@@ -282,11 +304,22 @@ pub fn start_ssdp_listener() {
                             }
                         }
                     }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::TimedOut => {
+                        continue;
+                    }
                     Err(_) => {
+                        if !RUNNING.load(Ordering::SeqCst) {
+                            break;
+                        }
                         std::thread::sleep(std::time::Duration::from_millis(50));
                     }
                 }
             }
+
+            let _ = std_socket.leave_multicast_v4(&multi_addr, &any_addr);
+            RUNNING.store(false, Ordering::SeqCst);
         })
         .expect("failed to spawn dial ssdp thread");
+
+    *SSDP_HANDLE.lock().unwrap() = Some(handle);
 }

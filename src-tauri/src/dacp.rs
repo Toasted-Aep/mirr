@@ -354,14 +354,14 @@ fn match_endpoint(
     // 1. If client_ip is known, prefer matching at that specific IP:
     if let Some(client) = client_ip {
         if let Some(id) = &session.dacp_id {
-            let want = strip_leading_zeros(id);
+            let want = strip_leading_zeros(id).to_ascii_uppercase();
             for ((instance, ip), port) in endpoints {
                 if ip != client {
                     continue;
                 }
                 if let Some(adv) = instance.strip_prefix("iTunes_Ctrl_") {
-                    let adv = adv.to_ascii_uppercase();
-                    if strip_leading_zeros(&adv) == want {
+                    let adv_upper = adv.to_ascii_uppercase();
+                    if strip_leading_zeros(&adv_upper) == want {
                         return Some((ip.clone(), *port));
                     }
                 }
@@ -377,21 +377,19 @@ fn match_endpoint(
 
     // 2. Direct cryptographic / identifier match: DACP-ID <-> iTunes_Ctrl_<id>
     if let Some(id) = &session.dacp_id {
-        let want = strip_leading_zeros(id);
+        let want = strip_leading_zeros(id).to_ascii_uppercase();
         for ((instance, ip), port) in endpoints {
             if let Some(adv) = instance.strip_prefix("iTunes_Ctrl_") {
-                let adv = adv.to_ascii_uppercase();
-                if strip_leading_zeros(&adv) == want {
+                let adv_upper = adv.to_ascii_uppercase();
+                if strip_leading_zeros(&adv_upper) == want {
                     return Some((ip.clone(), *port));
                 }
             }
         }
     }
 
-    // 3. Fallback when there is at least one DACP endpoint advertised on the LAN
-    if let Some(((_, ip), port)) = endpoints.iter().next() {
-        return Some((ip.clone(), *port));
-    }
+    // NOTE: Arbitrary LAN fallback (endpoints.iter().next()) is intentionally removed
+    // to prevent Active-Remote token leakage to unrelated LAN hosts.
 
     None
 }
@@ -583,5 +581,38 @@ mod tests {
         assert_eq!(parse_status(b"HTTP/1.1 200 OK\r\n"), Some(200));
         assert_eq!(parse_status(b"HTTP/1.1 403 Forbidden\r\n"), Some(403));
         assert_eq!(parse_status(b"garbage"), None);
+    }
+
+    #[test]
+    fn test_match_endpoint_no_arbitrary_fallback() {
+        let mut endpoints = HashMap::new();
+        endpoints.insert(("iTunes_Ctrl_ROUGE".to_string(), "192.168.1.200".to_string()), 3689);
+
+        let session = DacpSession {
+            dacp_id: Some("11223344".to_string()),
+            active_remote: "secret_token_123".to_string(),
+        };
+
+        // Disjoint ID and IP must return None
+        let res = match_endpoint(&session, &endpoints, Some("192.168.1.50"));
+        assert_eq!(res, None, "Must not match arbitrary rogue endpoint");
+
+        // Disjoint ID with no client IP must return None
+        let res_no_ip = match_endpoint(&session, &endpoints, None);
+        assert_eq!(res_no_ip, None, "Must not fallback when no IP provided");
+    }
+
+    #[test]
+    fn test_match_endpoint_case_insensitive() {
+        let mut endpoints = HashMap::new();
+        endpoints.insert(("iTunes_Ctrl_A1B2C3".to_string(), "192.168.1.100".to_string()), 3689);
+
+        let session = DacpSession {
+            dacp_id: Some("0000a1b2c3".to_string()),
+            active_remote: "token".to_string(),
+        };
+
+        let res = match_endpoint(&session, &endpoints, None);
+        assert_eq!(res, Some(("192.168.1.100".to_string(), 3689)));
     }
 }

@@ -14,11 +14,13 @@
 //! Mirr dies), its output is parsed for connection state, and its video window
 //! is docked into the main UI by `embed`.
 
-use std::io::BufRead;
+use std::collections::VecDeque;
+use std::io::{BufRead, Write};
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::process::{Child, ChildStderr, ChildStdout, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 
 use serde_json::json;
 use tauri::{AppHandle, Emitter, Manager};
@@ -41,6 +43,18 @@ fn default_true() -> bool {
     true
 }
 
+fn default_iphone_volume_step() -> u32 {
+    5
+}
+
+fn default_bg_theme() -> String {
+    "horizon".to_string()
+}
+
+fn default_close_action() -> String {
+    "tray".to_string()
+}
+
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EngineConfig {
@@ -54,12 +68,16 @@ pub struct EngineConfig {
     pub auto_switch_audio_output: bool,
     #[serde(default = "default_true")]
     pub prefer_dolby_atmos: bool,
-    // REMINDER / USER REQUIREMENT: Default to false (disabled) on first setup
-    // until previous/next/play/pause DACP control issues are fully resolved.
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub show_transport_controls: bool,
     #[serde(default = "default_receiver_mode")]
     pub receiver_mode: String,
+    #[serde(default = "default_iphone_volume_step")]
+    pub iphone_volume_step: u32,
+    #[serde(default = "default_bg_theme")]
+    pub bg_theme: String,
+    #[serde(default = "default_close_action")]
+    pub close_action: String,
 }
 
 impl EngineConfig {
@@ -81,20 +99,25 @@ impl Default for EngineConfig {
             audio_output_device: "default".to_string(),
             auto_switch_audio_output: true,
             prefer_dolby_atmos: true,
-            // REMINDER: Transport controls are disabled by default on initial app setup
-            // until transport playback controls (previous, play/pause, next) are completely resolved.
-            show_transport_controls: false,
+            show_transport_controls: true,
             receiver_mode: "dual".to_string(),
+            iphone_volume_step: 5,
+            bg_theme: "horizon".to_string(),
+            close_action: "tray".to_string(),
         }
     }
 }
 
+pub struct AirplayChild {
+    pub child: Arc<Mutex<Child>>,
+    pub generation: u64,
+    pub intentional_stop: Arc<AtomicBool>,
+    pub supervisor: Option<JoinHandle<()>>,
+}
+
 #[derive(Default)]
 struct Supervised {
-    /// (child, generation) — the generation tag lets a stale log-reader thread
-    /// recognise that the engine it watched has been replaced (PIDs get reused
-    /// on Windows, so comparing raw PIDs is not enough).
-    airplay_rx: Option<(Child, u64)>,
+    airplay_rx: Option<AirplayChild>,
     airplay2_rx: Option<Child>,
     aircast: Option<Child>,
 }
@@ -108,8 +131,95 @@ static GENERATION: AtomicU64 = AtomicU64::new(0);
 /// Last (state, detail) emitted — lets the frontend query the current state
 /// after it attaches its listeners (early events would otherwise be lost).
 static LAST_STATE: Mutex<(String, String)> = Mutex::new((String::new(), String::new()));
-static CONFIG: once_cell::sync::Lazy<Mutex<EngineConfig>> =
-    once_cell::sync::Lazy::new(|| Mutex::new(EngineConfig::default()));
+static CONFIG: once_cell::sync::Lazy<Mutex<EngineConfig>> = once_cell::sync::Lazy::new(|| {
+    #[cfg(test)]
+    {
+        Mutex::new(EngineConfig::default())
+    }
+    #[cfg(not(test))]
+    {
+        Mutex::new(load_config_from_path(&settings_path()))
+    }
+});
+
+pub fn settings_path() -> PathBuf {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    base.join("Mirr").join("settings.json")
+}
+
+pub fn load_config_from_path(path: &std::path::Path) -> EngineConfig {
+    match std::fs::read_to_string(path) {
+        Ok(raw) => match serde_json::from_str::<EngineConfig>(&raw) {
+            Ok(cfg) => sanitize_config(cfg),
+            Err(e) => {
+                eprintln!("[settings] Failed to parse {}: {e}", path.display());
+                EngineConfig::default()
+            }
+        },
+        Err(_) => EngineConfig::default(),
+    }
+}
+
+pub fn save_config_to_path(cfg: &EngineConfig, path: &std::path::Path) -> std::io::Result<()> {
+    let parent = path.parent().unwrap_or_else(|| std::path::Path::new("."));
+    std::fs::create_dir_all(parent)?;
+
+    let serialized = serde_json::to_string_pretty(cfg)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+
+    // Atomic persistence: write to a temporary file in the same directory,
+    // sync file buffers to physical disk, and atomically rename over destination.
+    let file_name = path
+        .file_name()
+        .map(|f| f.to_string_lossy())
+        .unwrap_or_else(|| std::borrow::Cow::Borrowed("settings.json"));
+    let tmp_path = parent.join(format!("{}.{}.tmp", file_name, uuid::Uuid::new_v4()));
+
+    let write_and_sync = || -> std::io::Result<()> {
+        let mut file = std::fs::File::create(&tmp_path)?;
+        file.write_all(serialized.as_bytes())?;
+        file.sync_all()?;
+        Ok(())
+    };
+
+    if let Err(e) = write_and_sync() {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+
+    let mut rename_res = std::fs::rename(&tmp_path, path);
+    #[cfg(windows)]
+    if rename_res.is_err() {
+        // On Windows, transient file locks (e.g. antivirus scanning) can cause temporary sharing violations.
+        // Retry with backoff before failing.
+        for _ in 0..5 {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            rename_res = std::fs::rename(&tmp_path, path);
+            if rename_res.is_ok() {
+                break;
+            }
+        }
+    }
+
+    if let Err(e) = rename_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+
+    Ok(())
+}
+
+pub fn save_config() {
+    let cfg = get_config();
+    #[cfg(not(test))]
+    if let Err(e) = save_config_to_path(&cfg, &settings_path()) {
+        eprintln!("[settings] Failed to save settings: {e}");
+    }
+    #[cfg(test)]
+    let _ = cfg;
+}
 
 pub fn get_config() -> EngineConfig {
     CONFIG.lock().unwrap().clone()
@@ -157,17 +267,51 @@ pub fn sanitize_audio_device(dev: &str) -> String {
     }
 }
 
+/// Sanitize iPhone volume button step percentage (`1..=50`, defaulting to `5` when `0`).
+pub fn sanitize_iphone_volume_step(step: u32) -> u32 {
+    if step == 0 {
+        5
+    } else {
+        step.clamp(1, 50)
+    }
+}
+
+/// Sanitize background theme identifier.
+pub fn sanitize_bg_theme(theme: &str) -> String {
+    match theme.trim() {
+        "horizon" | "graphite" | "ink" | "espresso" | "grid" | "acrylic" | "aurora" => {
+            theme.trim().to_string()
+        }
+        _ => "horizon".to_string(),
+    }
+}
+
+/// Sanitize window close button behavior (`"tray"`, `"minimize"`, or `"quit"`).
+pub fn sanitize_close_action(action: &str) -> String {
+    match action.trim().to_ascii_lowercase().as_str() {
+        "tray" | "minimize" | "quit" => action.trim().to_ascii_lowercase(),
+        _ => "tray".to_string(),
+    }
+}
+
 /// Normalize and validate all engine configuration fields before application.
 pub fn sanitize_config(mut cfg: EngineConfig) -> EngineConfig {
     cfg.broadcast_name = sanitize_broadcast_name(&cfg.broadcast_name);
     cfg.fps = normalize_fps(cfg.fps);
     cfg.audio_output_device = sanitize_audio_device(&cfg.audio_output_device);
+    cfg.iphone_volume_step = sanitize_iphone_volume_step(cfg.iphone_volume_step);
+    cfg.bg_theme = sanitize_bg_theme(&cfg.bg_theme);
+    cfg.close_action = sanitize_close_action(&cfg.close_action);
     cfg
 }
 
 pub fn set_config(cfg: EngineConfig) -> EngineConfig {
     let cfg = sanitize_config(cfg);
     *CONFIG.lock().unwrap() = cfg.clone();
+    #[cfg(not(test))]
+    if let Err(e) = save_config_to_path(&cfg, &settings_path()) {
+        eprintln!("[settings] Failed to persist settings: {e}");
+    }
     cfg
 }
 
@@ -349,16 +493,19 @@ pub fn diagnostics(app: &AppHandle) -> serde_json::Value {
         "audioOutputDevice": cfg.audio_output_device,
         "autoSwitchAudioOutput": cfg.auto_switch_audio_output,
         "preferDolbyAtmos": cfg.prefer_dolby_atmos,
-        "localsendPort": 53317,
+        "localsendPort": crate::localsend::active_port(),
+        "localsend_port_53317": crate::localsend::port_collision_status(),
         "airplay2Running": crate::airplay2::is_running(),
     })
 }
 
 pub fn is_airplay_receiver_running() -> bool {
-    let mut st = STATE.lock().unwrap();
-    if let Some((child, _)) = st.airplay_rx.as_mut() {
-        if child.try_wait().ok().flatten().is_none() {
-            return true;
+    let st = STATE.lock().unwrap();
+    if let Some(rx) = st.airplay_rx.as_ref() {
+        if let Ok(mut child) = rx.child.lock() {
+            if child.try_wait().ok().flatten().is_none() {
+                return true;
+            }
         }
     }
     false
@@ -392,6 +539,9 @@ pub fn build_uxplay_cmd(
         "-p", "7100", // port 7100 for screen mirroring (coexists with AirPlay 2 on 7000)
         "-fps", &fps_str,
         "-nofreeze", // don't leave a frozen last frame after a connection reset
+        "-d", "1",   // log SET_PARAMETER volume updates
+        "-db", "-0.1:0.0", // keep internal GStreamer attenuation near unity; Mirr scales PC master volume
+        "-vol", "1.0",
     ]);
 
     // Presentation timing & QoS frame dropping:
@@ -434,15 +584,29 @@ pub fn build_uxplay_cmd(
 /// The engine runs with a hidden console; its video output is docked into the
 /// main window by `embed::ensure_watcher`.
 pub fn start_airplay_receiver(app: &AppHandle) -> anyhow::Result<()> {
-    let mut st = STATE.lock().unwrap();
-    if let Some((child, _)) = st.airplay_rx.as_mut() {
-        if child.try_wait()?.is_none() {
-            return Ok(()); // already running
+    // 1. Release STATE.lock() before path resolution and process spawn (Feature 1)
+    {
+        let mut st = STATE.lock().unwrap();
+        if let Some(rx) = st.airplay_rx.as_mut() {
+            if let Ok(mut child) = rx.child.lock() {
+                if child.try_wait()?.is_none() {
+                    return Ok(()); // already running
+                }
+            }
+            st.airplay_rx = None; // reap a dead child, then restart
         }
-        st.airplay_rx = None; // reap a dead child, then restart
     }
 
-    let (exe, bin, plugins) = resolve_uxplay(app)?;
+    // 2. Perform file scanning and path resolution without holding STATE.lock()
+    let (exe, bin, plugins) = match resolve_uxplay(app) {
+        Ok(res) => res,
+        Err(e) => {
+            let msg = e.to_string();
+            emit_status(app, "error", &msg);
+            let _ = app.emit("error", serde_json::json!({ "engine": "airplay", "message": &msg }));
+            return Err(e);
+        }
+    };
     let cfg = get_config();
 
     // Export dir must exist BEFORE spawn; degrade (no now-playing/remote)
@@ -467,15 +631,32 @@ pub fn start_airplay_receiver(app: &AppHandle) -> anyhow::Result<()> {
         cmd.env("GST_PLUGIN_PATH", plugins)
             .env("GST_PLUGIN_SYSTEM_PATH", plugins);
     }
+    // Isolate GStreamer registry cache into Mirr app data if not overridden by env
+    if std::env::var_os("GST_REGISTRY_1_0").is_none() {
+        if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
+            let cache_path = std::path::PathBuf::from(local_app).join("Mirr").join("gst-registry.bin");
+            if let Some(parent) = cache_path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            cmd.env("GST_REGISTRY_1_0", cache_path);
+        }
+    }
     let path = std::env::var("PATH").unwrap_or_default();
     cmd.env("PATH", format!("{};{}", bin.display(), path));
 
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
 
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| anyhow::anyhow!("failed to start AirPlay engine ({}): {e}", exe.display()))?;
+    // 3. Spawn child process without holding STATE.lock()
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            let msg = format!("failed to start AirPlay engine ({}): {e}", exe.display());
+            emit_status(app, "error", &msg);
+            let _ = app.emit("error", serde_json::json!({ "engine": "airplay", "message": &msg }));
+            return Err(anyhow::anyhow!("{msg}"));
+        }
+    };
 
     #[cfg(windows)]
     {
@@ -489,16 +670,57 @@ pub fn start_airplay_receiver(app: &AppHandle) -> anyhow::Result<()> {
     crate::dacp::ensure_watcher(app.clone());
 
     let generation = GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
+    let intentional_stop = Arc::new(AtomicBool::new(false));
 
-    // Parse engine output for lifecycle events; EOF means the engine exited.
-    if let Some(stdout) = child.stdout.take() {
-        spawn_log_reader(app.clone(), generation, stdout);
-    }
-    if let Some(stderr) = child.stderr.take() {
-        spawn_log_reader(app.clone(), generation, stderr);
+    // 4. Extract stdio streams and spawn synchronized log reader and supervisor threads
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+
+    let stdout_handle = if let Some(stdout) = stdout_pipe {
+        spawn_stdout_reader(app.clone(), stdout)
+    } else {
+        std::thread::spawn(|| ())
+    };
+
+    let stderr_handle = if let Some(stderr) = stderr_pipe {
+        spawn_stderr_reader(app.clone(), stderr)
+    } else {
+        std::thread::spawn(|| Vec::new())
+    };
+
+    let child_arc = Arc::new(Mutex::new(child));
+    let sup_handle = spawn_supervisor(
+        app.clone(),
+        generation,
+        child_arc.clone(),
+        stdout_handle,
+        stderr_handle,
+        intentional_stop.clone(),
+    );
+
+    // 5. Store child in STATE under brief lock; kill and wait any old child OUTSIDE the lock
+    let old_to_kill = {
+        let mut st = STATE.lock().unwrap();
+        let old = st.airplay_rx.take();
+        st.airplay_rx = Some(AirplayChild {
+            child: child_arc,
+            generation,
+            intentional_stop,
+            supervisor: Some(sup_handle),
+        });
+        old
+    };
+
+    if let Some(old_rx) = old_to_kill {
+        old_rx.intentional_stop.store(true, Ordering::SeqCst);
+        if let Ok(mut c) = old_rx.child.lock() {
+            let _ = c.kill();
+        }
+        if let Some(sup) = old_rx.supervisor {
+            let _ = sup.join();
+        }
     }
 
-    st.airplay_rx = Some((child, generation));
     Ok(())
 }
 
@@ -514,70 +736,219 @@ fn is_stream_stop_marker(line: &str) -> bool {
         || line.contains("video renderer reset")
 }
 
-fn spawn_log_reader(app: AppHandle, generation: u64, pipe: impl std::io::Read + Send + 'static) {
-    std::thread::spawn(move || {
-        // Read raw bytes: GStreamer happily logs non-UTF-8 (localized device
-        // names), which would abort a .lines() loop long before EOF.
-        let mut reader = std::io::BufReader::new(pipe);
-        let mut buf = Vec::new();
-        loop {
-            buf.clear();
-            match reader.read_until(b'\n', &mut buf) {
-                Ok(0) | Err(_) => break, // EOF or unreadable pipe
-                Ok(_) => {}
-            }
-            let line = String::from_utf8_lossy(&buf);
-            let line = line.trim_end();
-            let l = line.to_lowercase();
-            if l.contains("initialized server socket") {
-                emit_status(&app, "ready", "");
-            } else if l.contains("connection request") {
-                emit_status(&app, "connecting", "");
-                // Also tell the window watcher a mirror handshake is in flight,
-                // so it polls for the engine's video window at the fast cadence
-                // instead of its slow idle one (see embed::set_seeking).
-                crate::embed::set_seeking(true);
-            }
-            if is_stream_stop_marker(&l) {
-                crate::embed::note_stream_stop(app.clone());
-            }
-            crate::nowplaying::on_log_line(&app, line);
-            crate::dacp::on_log_line(&app, line);
-            crate::discovery::on_log_line(&app, line);
-            // NOTE: there used to be an `app.emit("airplay://log", ...)` here.
-            // It was removed deliberately: no frontend code ever listened for
-            // it, and UxPlay/GStreamer are chatty on both pipes (an `audio
-            // progress` line ~1/s for a whole session), so every line paid a
-            // String clone + serde serialization + a cross-process wake of the
-            // WebView2 renderer for a payload nothing read. If a log console is
-            // ever added, reinstate it behind a debug flag (e.g. only emit when
-            // a `MIRR_LOG_CONSOLE` env var / setting is set) rather than
-            // unconditionally — the hot path must stay silent by default.
+pub fn parse_uxplay_volume_line(line: &str) -> Option<f32> {
+    let lower = line.to_ascii_lowercase();
+    let idx = lower.find("volume:")?;
+    if idx > 0 {
+        let prev = lower.as_bytes()[idx - 1];
+        if !prev.is_ascii_whitespace() && prev != b':' && prev != b']' {
+            return None;
         }
-        // EOF — the engine died or was stopped. Take the child under the lock
-        // only if it is still our generation, but wait() OUTSIDE the lock so a
-        // slow reap can never deadlock the supervisor.
-        let stale_child = {
-            let mut st = STATE.lock().unwrap();
-            match &st.airplay_rx {
-                Some((_, gen)) if *gen == generation => {
-                    st.airplay_rx.take().map(|(child, _)| child)
+    }
+    let rest = lower[idx + "volume:".len()..].trim_start();
+    let token = rest.split(|c: char| c.is_ascii_whitespace() || c == ',' || c == ';').next()?;
+    let db = token.parse::<f32>().ok()?;
+    if db.is_finite() && (-145.0..=1.0).contains(&db) {
+        Some(db)
+    } else {
+        None
+    }
+}
+
+/// Picture size from UxPlay's "begin video stream wxh = 1180x2556; source ..."
+/// line. It is printed again whenever the phone turns.
+pub fn parse_video_size_line(line: &str) -> Option<(u32, u32)> {
+    let lower = line.to_ascii_lowercase();
+    let rest = &lower[lower.find("wxh =")? + "wxh =".len()..];
+    let token = rest.split(';').next()?.trim();
+    let (w, h) = token.split_once('x')?;
+    let (w, h) = (w.trim().parse().ok()?, h.trim().parse().ok()?);
+    (w > 0 && h > 0).then_some((w, h))
+}
+
+/// Last size the phone sent, for a page that attaches after the line went by.
+static VIDEO_SIZE: Mutex<Option<(u32, u32)>> = Mutex::new(None);
+
+pub fn video_size() -> Option<(u32, u32)> {
+    *VIDEO_SIZE.lock().unwrap()
+}
+
+fn handle_log_line(app: &AppHandle, line: &str) {
+    let l = line.to_lowercase();
+    if let Some((w, h)) = parse_video_size_line(&l) {
+        *VIDEO_SIZE.lock().unwrap() = Some((w, h));
+        let _ = app.emit("mirror://size", json!({ "width": w, "height": h }));
+    }
+    if l.contains("initialized server socket") {
+        emit_status(app, "ready", "");
+    } else if l.contains("connection request") {
+        crate::audio::reset_iphone_volume_session();
+        emit_status(app, "connecting", "");
+        // Also tell the window watcher a mirror handshake is in flight,
+        // so it polls for the engine's video window at the fast cadence
+        // instead of its slow idle one (see embed::set_seeking).
+        crate::embed::set_seeking(true);
+    } else if l.contains("start audio connection") {
+        crate::audio::reset_iphone_volume_session();
+    }
+    if let Some(db) = parse_uxplay_volume_line(&l) {
+        crate::audio::apply_iphone_volume_db(app, db);
+    }
+    if is_stream_stop_marker(&l) {
+        crate::embed::note_stream_stop(app.clone());
+    }
+    crate::nowplaying::on_log_line(app, line);
+    crate::dacp::on_log_line(app, line);
+    crate::discovery::on_log_line(app, line);
+}
+
+fn spawn_stdout_reader(app: AppHandle, pipe: ChildStdout) -> JoinHandle<()> {
+    std::thread::Builder::new()
+        .name("airplay-stdout".to_string())
+        .spawn(move || {
+            let mut reader = std::io::BufReader::new(pipe);
+            let mut buf = Vec::new();
+            loop {
+                buf.clear();
+                match reader.read_until(b'\n', &mut buf) {
+                    Ok(0) | Err(_) => break, // EOF or unreadable pipe
+                    Ok(_) => {}
                 }
-                _ => None,
+                let raw_line = String::from_utf8_lossy(&buf);
+                let line = raw_line.trim_end();
+                handle_log_line(&app, line);
             }
+        })
+        .expect("failed to spawn stdout reader thread")
+}
+
+fn spawn_stderr_reader(app: AppHandle, pipe: ChildStderr) -> JoinHandle<Vec<String>> {
+    std::thread::Builder::new()
+        .name("airplay-stderr".to_string())
+        .spawn(move || {
+            let mut reader = std::io::BufReader::new(pipe);
+            let mut buf = Vec::new();
+            let mut ring = VecDeque::with_capacity(30);
+            loop {
+                buf.clear();
+                match reader.read_until(b'\n', &mut buf) {
+                    Ok(0) | Err(_) => break, // EOF or unreadable pipe
+                    Ok(_) => {}
+                }
+                let raw_line = String::from_utf8_lossy(&buf);
+                let line = raw_line.trim_end();
+                let trimmed = line.trim();
+                if !trimmed.is_empty() {
+                    if ring.len() >= 30 {
+                        ring.pop_front();
+                    }
+                    ring.push_back(trimmed.to_string());
+                }
+                handle_log_line(&app, line);
+            }
+            ring.into_iter().collect()
+        })
+        .expect("failed to spawn stderr reader thread")
+}
+
+/// Format exit status and stderr diagnostics into a displayable string.
+/// Returns `(is_abnormal, detail_message)`.
+pub fn format_exit_diagnostics(exit_code: Option<i32>, stderr_lines: &[String]) -> (bool, String) {
+    let is_abnormal = match exit_code {
+        Some(0) => false,
+        _ => true,
+    };
+    if !is_abnormal {
+        return (false, String::new());
+    }
+
+    let code_str = match exit_code {
+        Some(c) => format!("code {c}"),
+        None => "signal termination".to_string(),
+    };
+
+    let detail = if !stderr_lines.is_empty() {
+        let last_lines = if stderr_lines.len() > 3 {
+            &stderr_lines[stderr_lines.len() - 3..]
+        } else {
+            &stderr_lines[..]
         };
-        if let Some(mut child) = stale_child {
+        format!("Engine terminated ({code_str}): {}", last_lines.join(" | "))
+    } else {
+        format!("Engine terminated unexpectedly ({code_str})")
+    };
+
+    (true, detail)
+}
+
+fn spawn_supervisor(
+    app: AppHandle,
+    generation: u64,
+    child: Arc<Mutex<Child>>,
+    stdout_handle: JoinHandle<()>,
+    stderr_handle: JoinHandle<Vec<String>>,
+    intentional_stop: Arc<AtomicBool>,
+) -> JoinHandle<()> {
+    std::thread::Builder::new()
+        .name("airplay-supervisor".to_string())
+        .spawn(move || {
+            // Feature 3: Synchronize stdout and stderr reader threads before child reap
+            let _ = stdout_handle.join();
+            let stderr_lines = stderr_handle.join().unwrap_or_default();
+
+            // Feature 1: Reap child and inspect ExitStatus
+            let exit_status = {
+                if let Ok(mut c) = child.lock() {
+                    c.wait().ok()
+                } else {
+                    None
+                }
+            };
+
             #[cfg(windows)]
             crate::embed::set_engine_pid(0);
-            let _ = child.wait();
-            emit_status(&app, "stopped", "");
+
+            // Clean up STATE if generation matches
+            {
+                let mut st = STATE.lock().unwrap();
+                if let Some(rx) = st.airplay_rx.as_ref() {
+                    if rx.generation == generation {
+                        st.airplay_rx = None;
+                    }
+                }
+            }
+
+            let was_intentional = intentional_stop.load(Ordering::SeqCst);
+            if was_intentional {
+                emit_status(&app, "stopped", "");
+            } else {
+                let exit_code = exit_status.and_then(|s| s.code());
+                let (is_abnormal, detail) = format_exit_diagnostics(exit_code, &stderr_lines);
+
+                if is_abnormal {
+                    eprintln!("[engines] AirPlay receiver exited abnormally: {detail}");
+                    emit_status(&app, "error", &detail);
+                    let _ = app.emit(
+                        "error",
+                        serde_json::json!({
+                            "engine": "airplay",
+                            "message": &detail,
+                            "code": exit_code,
+                            "stderr": stderr_lines,
+                        }),
+                    );
+                } else {
+                    emit_status(&app, "stopped", "");
+                }
+            }
+
             crate::nowplaying::on_engine_stop(&app);
             crate::dacp::on_engine_stop(&app);
             crate::discovery::note_client_disconnected();
             crate::discovery::emit_devices();
             clean_export_files();
-        }
-    });
+        })
+        .expect("failed to spawn airplay supervisor thread")
 }
 
 pub fn stop_airplay_receiver(app: &AppHandle) {
@@ -585,22 +956,21 @@ pub fn stop_airplay_receiver(app: &AppHandle) {
         let mut st = STATE.lock().unwrap();
         let taken = st.airplay_rx.take();
         if taken.is_some() {
-            // clear the pid while still holding the lock so a concurrent
-            // start can't have its fresh pid clobbered
             #[cfg(windows)]
             crate::embed::set_engine_pid(0);
         }
         taken
     };
-    if let Some((mut child, _)) = taken {
-        let _ = child.kill();
-        let _ = child.wait();
+    if let Some(rx) = taken {
+        rx.intentional_stop.store(true, Ordering::SeqCst);
+        if let Ok(mut child) = rx.child.lock() {
+            let _ = child.kill();
+        }
+        if let Some(sup) = rx.supervisor {
+            let _ = sup.join();
+        }
+    } else {
         emit_status(app, "stopped", "");
-        crate::nowplaying::on_engine_stop(app);
-        crate::dacp::on_engine_stop(app);
-        crate::discovery::note_client_disconnected();
-        crate::discovery::emit_devices();
-        clean_export_files();
     }
 }
 
@@ -633,19 +1003,29 @@ pub fn airplay2_state() -> serde_json::Value {
 /// Kill every engine — call on app exit. The Job Object is the crash-path
 /// backstop; this is the orderly path.
 pub fn shutdown_all() {
+    save_config();
+    let taken_airplay = {
+        let mut st = STATE.lock().unwrap();
+        st.airplay_rx.take()
+    };
+    if let Some(rx) = taken_airplay {
+        rx.intentional_stop.store(true, Ordering::SeqCst);
+        if let Ok(mut c) = rx.child.lock() {
+            let _ = c.kill();
+        }
+        if let Some(sup) = rx.supervisor {
+            let _ = sup.join();
+        }
+    }
+
     let mut st = STATE.lock().unwrap();
-    if let Some((c, _)) = st.airplay_rx.as_mut() {
+    if let Some(mut c) = st.airplay2_rx.take() {
         let _ = c.kill();
         let _ = c.wait();
     }
-    st.airplay_rx = None;
-    let st = &mut *st;
-    for child in [&mut st.airplay2_rx, &mut st.aircast] {
-        if let Some(c) = child.as_mut() {
-            let _ = c.kill();
-            let _ = c.wait();
-        }
-        *child = None;
+    if let Some(mut c) = st.aircast.take() {
+        let _ = c.kill();
+        let _ = c.wait();
     }
     crate::airplay2::stop(None);
     crate::aircast::stop_aircast();
@@ -657,6 +1037,14 @@ pub fn shutdown_all() {
 mod tests {
     use super::*;
     use std::path::Path;
+
+    #[test]
+    fn test_parse_video_size_line() {
+        let line = "begin video stream wxh = 1180x2556; source 1180x2556";
+        assert_eq!(parse_video_size_line(line), Some((1180, 2556)));
+        assert_eq!(parse_video_size_line("begin video stream wxh = 0x0; source 0x0"), None);
+        assert_eq!(parse_video_size_line("audio progress 1:00"), None);
+    }
 
     #[test]
     fn test_engine_config_default_vsync_is_true() {
@@ -770,6 +1158,132 @@ mod tests {
         assert_eq!(sanitize_audio_device(""), "default");
         assert_eq!(sanitize_audio_device("   "), "default");
         assert_eq!(sanitize_audio_device("Realtek Audio"), "Realtek Audio");
+    }
+
+    #[test]
+    fn test_sanitize_iphone_volume_step_and_theme() {
+        assert_eq!(sanitize_iphone_volume_step(0), 5);
+        assert_eq!(sanitize_iphone_volume_step(5), 5);
+        assert_eq!(sanitize_iphone_volume_step(12), 12);
+        assert_eq!(sanitize_iphone_volume_step(99), 50);
+        assert_eq!(sanitize_bg_theme("ink"), "ink");
+        assert_eq!(sanitize_bg_theme("invalid"), "horizon");
+    }
+
+    #[test]
+    fn test_settings_external_file_roundtrip() {
+        let temp_dir = std::env::temp_dir().join(format!("mirr-settings-test-{}", uuid::Uuid::new_v4()));
+        let cfg_file = temp_dir.join("Mirr").join("settings.json");
+
+        let mut cfg = EngineConfig::default();
+        cfg.broadcast_name = "Living Room Mirr".to_string();
+        cfg.fps = 30;
+        cfg.iphone_volume_step = 8;
+        cfg.bg_theme = "aurora".to_string();
+        cfg.prefer_dolby_atmos = false;
+        cfg.receiver_mode = "airplay2".to_string();
+
+        save_config_to_path(&cfg, &cfg_file).expect("save settings file");
+        let loaded = load_config_from_path(&cfg_file);
+        assert_eq!(loaded, cfg);
+
+        // Missing file returns clean defaults
+        let missing = load_config_from_path(&temp_dir.join("missing.json"));
+        assert_eq!(missing.iphone_volume_step, 5);
+        assert_eq!(missing.bg_theme, "horizon");
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_parse_uxplay_volume_line() {
+        assert_eq!(parse_uxplay_volume_line("volume: -15.000000"), Some(-15.0));
+        assert_eq!(parse_uxplay_volume_line("[raop] volume: 0.000000"), Some(0.0));
+        assert_eq!(parse_uxplay_volume_line("volume: -144.000000"), Some(-144.0));
+        assert_eq!(parse_uxplay_volume_line("initial_volume attenuation 0.0"), None);
+    }
+
+    #[test]
+    fn test_format_exit_diagnostics_clean_exit() {
+        let (abnormal, detail) = format_exit_diagnostics(Some(0), &[]);
+        assert!(!abnormal, "Exit code 0 must not be flagged as abnormal");
+        assert!(detail.is_empty(), "Clean exit detail must be empty");
+    }
+
+    #[test]
+    fn test_format_exit_diagnostics_error_with_stderr() {
+        let stderr = vec![
+            "GStreamer-CRITICAL: d3d11videosink initialization failed".to_string(),
+            "server_socket: bind failed: Address already in use".to_string(),
+        ];
+        let (abnormal, detail) = format_exit_diagnostics(Some(1), &stderr);
+        assert!(abnormal, "Non-zero exit code must be abnormal");
+        assert!(detail.contains("code 1"), "Detail must include exit code");
+        assert!(detail.contains("Address already in use"), "Detail must include captured stderr");
+    }
+
+    #[test]
+    fn test_format_exit_diagnostics_signal_termination() {
+        let (abnormal, detail) = format_exit_diagnostics(None, &[]);
+        assert!(abnormal, "Signal termination must be abnormal");
+        assert!(detail.contains("signal termination"), "Detail must state signal termination");
+    }
+
+    #[test]
+    fn test_format_exit_diagnostics_limits_last_lines() {
+        let stderr = (1..=10).map(|i| format!("log line {i}")).collect::<Vec<_>>();
+        let (abnormal, detail) = format_exit_diagnostics(Some(2), &stderr);
+        assert!(abnormal);
+        assert!(detail.contains("log line 10"));
+        assert!(detail.contains("log line 9"));
+        assert!(detail.contains("log line 8"));
+        assert!(!detail.contains("log line 1 |"), "Must only include last 3 lines in summary");
+    }
+
+    #[test]
+    fn test_save_config_to_path_atomic() {
+        let temp_dir = std::env::temp_dir().join(format!("mirr-atomic-test-{}", uuid::Uuid::new_v4()));
+        let cfg_file = temp_dir.join("subdir").join("settings.json");
+
+        let mut cfg = EngineConfig::default();
+        cfg.broadcast_name = "AtomicTest".to_string();
+        cfg.fps = 30;
+
+        // Verify creation of parent directories and atomic write
+        let res = save_config_to_path(&cfg, &cfg_file);
+        assert!(res.is_ok(), "save_config_to_path must succeed");
+        assert!(cfg_file.is_file(), "Destination file must exist");
+
+        // Verify loaded content
+        let loaded = load_config_from_path(&cfg_file);
+        assert_eq!(loaded.broadcast_name, "AtomicTest");
+        assert_eq!(loaded.fps, 30);
+
+        // Verify atomic overwrite
+        cfg.broadcast_name = "UpdatedAtomic".to_string();
+        assert!(save_config_to_path(&cfg, &cfg_file).is_ok());
+        let reloaded = load_config_from_path(&cfg_file);
+        assert_eq!(reloaded.broadcast_name, "UpdatedAtomic");
+
+        // Ensure no lingering .tmp files in parent dir
+        let parent = cfg_file.parent().unwrap();
+        let tmp_files: Vec<_> = std::fs::read_dir(parent)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert_eq!(tmp_files.len(), 0, "No lingering .tmp files should exist after atomic save");
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_sanitize_close_action() {
+        assert_eq!(EngineConfig::default().close_action, "tray");
+        assert_eq!(sanitize_close_action("tray"), "tray");
+        assert_eq!(sanitize_close_action("minimize"), "minimize");
+        assert_eq!(sanitize_close_action("QUIT"), "quit");
+        assert_eq!(sanitize_close_action("bogus"), "tray");
     }
 }
 

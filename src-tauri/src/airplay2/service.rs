@@ -9,19 +9,194 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use once_cell::sync::Lazy;
 use base64::Engine;
 use mdns_sd::ServiceInfo;
 use openairplay2::server::{serve, Context};
-use openairplay2::{txt_records, Event, Identity, Receiver, SinkFactory};
+use openairplay2::{
+    txt_records, Event, Identity, Receiver, RemoteCommand, RemoteControl, SinkFactory,
+};
 use serde_json::json;
 use tauri::{AppHandle, Emitter};
 
 use crate::airplay2::sink::WasapiSink;
 
 static RUNNING: AtomicBool = AtomicBool::new(false);
+static LISTENER_ACTIVE: AtomicBool = AtomicBool::new(false);
 static SERVICE_INFO: Mutex<Option<ServiceInfo>> = Mutex::new(None);
 static SHUTDOWN_TX: Mutex<Option<tokio::sync::oneshot::Sender<()>>> = Mutex::new(None);
 static DEDICATED_DAEMON: Mutex<Option<mdns_sd::ServiceDaemon>> = Mutex::new(None);
+static SHUTDOWN_NOTIFY: Lazy<Arc<tokio::sync::Notify>> = Lazy::new(|| Arc::new(tokio::sync::Notify::new()));
+static START_LOCK: Mutex<()> = Mutex::new(());
+
+/// The phone's player, while an AirPlay 2 session lets Mirr control it.
+static REMOTE: Mutex<Option<RemoteControl>> = Mutex::new(None);
+/// The command numbers that player says it takes. None until it has said, and
+/// it may never say.
+static OFFERED: Mutex<Option<Vec<u32>>> = Mutex::new(None);
+/// The songs that come next on the phone. Empty when it doesn't say.
+static UP_NEXT: Mutex<Vec<openairplay2::QueueItem>> = Mutex::new(Vec::new());
+/// When the session began, for the times in the log below.
+static SESSION_AT: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+
+/// Snapshot, and the payload of `airplay2://remote`:
+/// { available: bool, commands: null | [number] }.
+pub fn remote_state() -> serde_json::Value {
+    json!({
+        "available": REMOTE.lock().unwrap().is_some(),
+        "commands": *OFFERED.lock().unwrap(),
+    })
+}
+
+/// Snapshot, and the payload of `airplay2://upnext`: [{ title, artist, cover }],
+/// soonest first. The cover is an image address the page can show, or null.
+pub fn up_next() -> serde_json::Value {
+    let songs = UP_NEXT.lock().unwrap();
+    songs
+        .iter()
+        .map(|song| {
+            let data = &song.cover.data;
+            let cover = if !data.is_empty() {
+                let kind = match data[0] {
+                    0xff => "jpeg",
+                    0x89 => "png",
+                    _ => "webp",
+                };
+                let data = base64::engine::general_purpose::STANDARD.encode(data);
+                Some(format!("data:image/{kind};base64,{data}"))
+            } else {
+                Some(song.cover.url.clone()).filter(|url| !url.is_empty())
+            };
+            json!({ "title": song.title, "artist": song.artist, "cover": cover })
+        })
+        .collect()
+}
+
+fn set_up_next(app: &AppHandle, songs: Vec<openairplay2::QueueItem>) {
+    let mut current = UP_NEXT.lock().unwrap();
+    if *current == songs {
+        return;
+    }
+    *current = songs;
+    drop(current);
+    let _ = app.emit("airplay2://upnext", up_next());
+}
+
+/// Announce this receiver again. A phone tells it about its queue only while
+/// it says that other devices' remotes can reach the phone through it, which
+/// is so while music plays here.
+fn announce(playing: Option<&ServiceInfo>) {
+    let service = SERVICE_INFO.lock().unwrap();
+    let Some(idle) = service.as_ref() else {
+        return; // stopped, and no longer announced
+    };
+    let daemon = crate::discovery::shared_daemon().or(DEDICATED_DAEMON.lock().unwrap().clone());
+    if let Some(daemon) = daemon {
+        let _ = daemon.register(playing.unwrap_or(idle).clone());
+    }
+}
+
+/// Ask the phone's player to do something. Returns the status it answered
+/// with. Typed on purpose: nothing from the page's text reaches the phone.
+pub async fn remote_send(command: RemoteCommand) -> Result<u16, String> {
+    let remote = REMOTE.lock().unwrap().clone();
+    let Some(remote) = remote else {
+        return Err("remote not available".into());
+    };
+    let result = remote.send(command).await.map_err(|e| e.to_string());
+    log_remote(&format!("{command:?} -> {result:?}"), false);
+    result
+}
+
+/// The current session's exchange with the phone, in
+/// %LOCALAPPDATA%\Mirr\phone-controls.log. Phones and music apps differ in
+/// what they accept, and this shows which side refused. Never song details.
+fn log_remote(line: &str, fresh: bool) {
+    use std::io::Write;
+    let mut at = SESSION_AT.lock().unwrap();
+    if fresh {
+        *at = Some(std::time::Instant::now());
+    }
+    let secs = at.map_or(0.0, |t| t.elapsed().as_secs_f32());
+    let path = crate::engines::nowplaying_dir().with_file_name("phone-controls.log");
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .append(!fresh)
+        .truncate(fresh)
+        .open(path);
+    if let Ok(mut file) = file {
+        let _ = writeln!(file, "{secs:8.1}s  {line}");
+    }
+}
+
+/// Build an `openairplay2::Config` that preserves transient SRP pairing (`3939`)
+/// and exact `/info` compatibility with `openairplay2`.
+///
+/// NOTE: Do NOT set HomeKit (`1 << 46`), MFi (`1 << 51`), bit 56, or `AudioAccessory6,1`:
+/// `openairplay2` does not implement `/pair-verify` or HomeKit/MFi auth, so setting
+/// those bits causes iOS to reject the connection immediately. Spatial/Atmos routing is
+/// still advertised via `a2_name` and handled by `WasapiSink`.
+pub fn build_airplay2_config(
+    a2_name: &str,
+    base: &openairplay2::Config,
+    _spatial: &crate::audio::SpatialCapabilities,
+) -> openairplay2::Config {
+    let mut cfg = base.clone();
+    cfg.name = a2_name.to_string();
+    cfg
+}
+
+/// Bind an IPv4 TCP listener on `0.0.0.0:port` first so accepted LAN sockets report
+/// a native `IpAddr::V4` local address inside `openairplay2` (`Session::setup_timing`
+/// and `Session::setup_streams`). On Windows, dual-stack `[::]:port` sockets yield
+/// IPv4-mapped `::ffff:a.b.c.d` addresses that fail `TcpListener::bind`/`UdpSocket::bind`
+/// with `WSAEADDRNOTAVAIL` (10049) when `openairplay2` opens its event/data/control ports.
+fn try_bind_ipv4_or_v6(port: u16) -> std::io::Result<std::net::TcpListener> {
+    match std::net::TcpListener::bind(("0.0.0.0", port)) {
+        Ok(listener) => {
+            listener.set_nonblocking(true)?;
+            return Ok(listener);
+        }
+        Err(e)
+            if e.kind() != std::io::ErrorKind::AddrNotAvailable
+                && e.kind() != std::io::ErrorKind::Unsupported =>
+        {
+            return Err(e);
+        }
+        Err(_) => {}
+    }
+
+    let sock = socket2::Socket::new(
+        socket2::Domain::IPV6,
+        socket2::Type::STREAM,
+        Some(socket2::Protocol::TCP),
+    )?;
+    let _ = sock.set_only_v6(false);
+    let addr6 = std::net::SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, port));
+    sock.bind(&addr6.into())?;
+    sock.listen(128)?;
+    let listener: std::net::TcpListener = sock.into();
+    listener.set_nonblocking(true)?;
+    Ok(listener)
+}
+
+fn bind_airplay2_listener(port: u16) -> anyhow::Result<std::net::TcpListener> {
+    for attempt in 0..15 {
+        match try_bind_ipv4_or_v6(port) {
+            Ok(listener) => return Ok(listener),
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse && attempt < 14 => {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Err(e) => {
+                return Err(anyhow::anyhow!(
+                    "Failed to bind AirPlay 2 control port {port}: {e}"
+                ));
+            }
+        }
+    }
+    unreachable!()
+}
 
 pub fn is_running() -> bool {
     RUNNING.load(Ordering::SeqCst)
@@ -53,7 +228,29 @@ pub fn stop(app: Option<&AppHandle>) {
     }
 }
 
+/// Non-blocking async helper: waits for background receiver task to drop listener.
+pub async fn wait_for_stop() {
+    if !LISTENER_ACTIVE.load(Ordering::SeqCst) {
+        return;
+    }
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_millis(500),
+        SHUTDOWN_NOTIFY.notified(),
+    ).await;
+}
+
+/// Async non-blocking stop: initiates stop and awaits listener release asynchronously.
+pub async fn stop_async(app: Option<&AppHandle>) {
+    stop(app);
+    wait_for_stop().await;
+}
+
 pub fn start(app: AppHandle) -> anyhow::Result<()> {
+    let _lock = match START_LOCK.try_lock() {
+        Ok(guard) => guard,
+        Err(_) => return Ok(()),
+    };
+
     if RUNNING.load(Ordering::SeqCst) {
         return Ok(()); // already running
     }
@@ -95,75 +292,54 @@ pub fn start(app: AppHandle) -> anyhow::Result<()> {
     let identity = Identity::load_or_create(&identity_path)
         .map_err(|e| anyhow::anyhow!("Failed to load receiver identity: {e}"))?;
 
-    let mut config = base_receiver.config().clone();
-    config.name = a2_name.clone();
+    let mut config = build_airplay2_config(&a2_name, base_receiver.config(), &spatial_caps);
+    let _ = &mut config;
 
-    // Constant feature bitmasks:
-    // Base: 0x0001_8340_405F_CA00 (Standard AirPlay 2 + metadata bits)
-    // Multichannel (Bit 41): 1 << 41
-    // Lossless (Bit 46): 1 << 46
-    // Spatial Audio (Bit 51): 1 << 51
-    // Dolby Atmos (Bit 56): 1 << 56
-    const BASE_FEATURES: u64 = 0x0001_8340_405F_CA00;
-    const MULTICHANNEL_BIT: u64 = 1 << 41;
-    const LOSSLESS_BIT: u64 = 1 << 46;
-    const SPATIAL_BIT: u64 = 1 << 51;
-    const ATMOS_BIT: u64 = 1 << 56;
-
-    if spatial_caps.is_dolby_atmos {
-        // Upgrade simulated speaker to Apple HomePod (2nd gen) with Dolby Atmos
-        config.model = "AudioAccessory6,1".to_string();
-        config.features = BASE_FEATURES | MULTICHANNEL_BIT | LOSSLESS_BIT | SPATIAL_BIT | ATMOS_BIT;
-    } else if spatial_caps.is_spatial_supported {
-        // Upgrade simulated speaker to Apple HomePod mini with Spatial Audio
-        config.model = "AudioAccessory5,1".to_string();
-        config.features = BASE_FEATURES | MULTICHANNEL_BIT | LOSSLESS_BIT | SPATIAL_BIT;
-    }
-
-    // Generate TXT records from the updated config & identity
-    let generated_records = txt_records(&config, &identity);
-    let mut props = HashMap::new();
-    for rec in generated_records {
-        if let Some((k, v)) = rec.split_once('=') {
-            props.insert(k.to_string(), v.to_string());
+    // Generate TXT records matching the receiver's actual /info capabilities
+    // (no spoofed HomeKit/MFi flags so iOS uses transient SRP pairing 3939).
+    let props = |config: &openairplay2::Config| {
+        let mut props = HashMap::new();
+        for rec in txt_records(config, &identity) {
+            if let Some((k, v)) = rec.split_once('=') {
+                props.insert(k.to_string(), v.to_string());
+            }
         }
-    }
+        props
+    };
+    let mut playing = config.clone();
+    playing.status_flags |= openairplay2::RELAY_FLAG;
 
-    if spatial_caps.is_dolby_atmos {
-        props.insert("spatial".to_string(), "1".to_string());
-        props.insert("atmos".to_string(), "1".to_string());
-        props.insert("audioFormats".to_string(), "1,2,3,4".to_string());
-        props.insert("channels".to_string(), format!("{}", spatial_caps.max_channels.max(8)));
-        props.insert("soundTechnology".to_string(), spatial_caps.spatial_technology.clone());
-        props.insert("sf".to_string(), "0x4".to_string());
-    } else if spatial_caps.is_spatial_supported {
-        props.insert("spatial".to_string(), "1".to_string());
-        props.insert("audioFormats".to_string(), "1,2,3".to_string());
-        props.insert("channels".to_string(), format!("{}", spatial_caps.max_channels.max(2)));
-        props.insert("soundTechnology".to_string(), spatial_caps.spatial_technology.clone());
-    }
+    let lan_ip = crate::aircast::dial::best_lan_ip();
 
-    let lan_ip = local_ip_address::local_ip()
-        .map(|ip| ip.to_string())
-        .unwrap_or_else(|_| "127.0.0.1".to_string());
-
-    let hostname = crate::localsend::device_alias()
-        .replace(' ', "-")
-        .replace('.', "-");
-    let host_domain = format!("{hostname}.local.");
+    let host_domain = "mirr-airplay2.local.";
 
     let service_type = "_airplay._tcp.local.";
-    let s_info = ServiceInfo::new(
-        service_type,
-        &a2_name,
-        &host_domain,
-        lan_ip.as_str(),
-        7000,
-        Some(props),
-    )
-    .map_err(|e| anyhow::anyhow!("Failed to construct ServiceInfo for mDNS: {e}"))?
-    .enable_addr_auto();
+    let service_info = |props: HashMap<String, String>| {
+        ServiceInfo::new(
+            service_type,
+            &a2_name,
+            host_domain,
+            lan_ip.as_str(),
+            7000,
+            Some(props),
+        )
+        .map_err(|e| anyhow::anyhow!("Failed to construct ServiceInfo for mDNS: {e}"))
+    };
+    let s_info = service_info(props(&config))?;
+    let playing_info = service_info(props(&playing))?;
 
+    // STEP 1: BIND PORT 7000 TCP LISTENER FIRST
+    // If this fails, no mDNS is registered and RUNNING is NOT flipped to true.
+    let std_listener = match bind_airplay2_listener(7000) {
+        Ok(l) => l,
+        Err(e) => {
+            RUNNING.store(false, Ordering::SeqCst);
+            LISTENER_ACTIVE.store(false, Ordering::SeqCst);
+            return Err(e);
+        }
+    };
+
+    // STEP 2: REGISTER mDNS ADVERTISEMENT AFTER SUCCESSFUL BIND
     let daemon = crate::discovery::shared_daemon().or_else(|| {
         let d = mdns_sd::ServiceDaemon::new().ok()?;
         *DEDICATED_DAEMON.lock().unwrap() = Some(d.clone());
@@ -177,7 +353,9 @@ pub fn start(app: AppHandle) -> anyhow::Result<()> {
         }
     }
 
+    // STEP 3: FLIP STATE ATOMICS & SETUP CHANNELS
     RUNNING.store(true, Ordering::SeqCst);
+    LISTENER_ACTIVE.store(true, Ordering::SeqCst);
 
     let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel::<()>();
     *SHUTDOWN_TX.lock().unwrap() = Some(shutdown_tx);
@@ -187,18 +365,24 @@ pub fn start(app: AppHandle) -> anyhow::Result<()> {
     let app_clone = app.clone();
     let spatial_caps_clone = spatial_caps.clone();
 
-    // Bind listener directly on port 7000
-    let std_listener = std::net::TcpListener::bind("0.0.0.0:7000")
-        .or_else(|_| std::net::TcpListener::bind("127.0.0.1:7000"))
-        .map_err(|e| anyhow::anyhow!("Failed to bind AirPlay 2 control port 7000: {e}"))?;
-    std_listener.set_nonblocking(true)?;
-
-    // Spawn the receiver loop on Tokio runtime
+    // STEP 4: SPAWN RECEIVER LOOP ON TOKIO RUNTIME
     tauri::async_runtime::spawn(async move {
         let listener = match tokio::net::TcpListener::from_std(std_listener) {
             Ok(l) => l,
             Err(e) => {
                 eprintln!("[airplay2] Failed to convert std listener: {e}");
+                LISTENER_ACTIVE.store(false, Ordering::SeqCst);
+                RUNNING.store(false, Ordering::SeqCst);
+                let dedicated = DEDICATED_DAEMON.lock().unwrap().take();
+                let daemon = crate::discovery::shared_daemon().or(dedicated);
+                if let Some(daemon) = daemon {
+                    if let Some(info) = SERVICE_INFO.lock().unwrap().take() {
+                        let _ = daemon.unregister(&info.get_fullname());
+                    }
+                }
+                let _ = SHUTDOWN_TX.lock().unwrap().take();
+                SHUTDOWN_NOTIFY.notify_waiters();
+                let _ = app_clone.emit("airplay2://status", json!({ "state": "error", "detail": e.to_string() }));
                 return;
             }
         };
@@ -228,6 +412,8 @@ pub fn start(app: AppHandle) -> anyhow::Result<()> {
             while let Some(event) = event_rx.recv().await {
                 match event {
                     Event::SessionStarted { rate, channels, peer } => {
+                        crate::audio::reset_iphone_volume_session();
+                        crate::audio::set_app_paused(false);
                         let clean_peer = match peer {
                             std::net::IpAddr::V6(v6) => v6.to_ipv4_mapped().map(std::net::IpAddr::V4).unwrap_or(peer),
                             std::net::IpAddr::V4(_) => peer,
@@ -264,6 +450,9 @@ pub fn start(app: AppHandle) -> anyhow::Result<()> {
                         );
                         crate::discovery::note_client_connected(Some(&peer_str), None, None, None);
                         crate::nowplaying::airplay2_session_started(&app_events);
+                        log_remote("session started", true);
+                        announce(Some(&playing_info));
+                        set_up_next(&app_events, Vec::new());
                     }
                     Event::Metadata { title, artist, album } => {
                         let _ = app_events.emit(
@@ -322,29 +511,57 @@ pub fn start(app: AppHandle) -> anyhow::Result<()> {
                         );
                     }
                     Event::Volume { db } => {
-                        // Map dB [-30, 0] to pct [0.0, 1.0]
-                        let pct = if db <= -144.0 || db <= -30.0 {
-                            0.0
-                        } else {
-                            ((db + 30.0) / 30.0).clamp(0.0, 1.0)
-                        };
-                        let _ = app_events.emit(
-                            "airplay2://volume",
-                            json!({ "db": db, "percent": pct }),
-                        );
-                        let _ = crate::audio::set_volume(pct * 100.0, None);
+                        crate::audio::apply_iphone_volume_db(&app_events, db);
+                    }
+                    Event::Remote(remote) => {
+                        {
+                            let mut current = REMOTE.lock().unwrap();
+                            if !remote.is_closed() {
+                                *current = Some(remote);
+                            } else if current.as_ref() == Some(&remote) {
+                                *current = None;
+                            }
+                        }
+                        let state = remote_state();
+                        log_remote(&format!("controls {state}"), false);
+                        let _ = app_events.emit("airplay2://remote", state);
+                    }
+                    Event::SupportedCommands(commands) => {
+                        *OFFERED.lock().unwrap() = Some(commands);
+                        let state = remote_state();
+                        log_remote(&format!("controls {state}"), false);
+                        let _ = app_events.emit("airplay2://remote", state);
                     }
                     Event::Paused(paused) => {
+                        log_remote(if paused { "phone paused" } else { "phone playing" }, false);
+                        crate::audio::set_app_paused(paused);
                         let _ = app_events.emit(
                             "airplay2://paused",
                             json!({ "paused": paused }),
                         );
                         crate::nowplaying::airplay2_paused(&app_events, paused);
                     }
+                    Event::UpNext(songs) => {
+                        let sent = songs.iter().filter(|s| !s.cover.data.is_empty()).count();
+                        let linked = songs.iter().filter(|s| !s.cover.url.is_empty()).count();
+                        let line = format!(
+                            "next songs: {}, covers sent {sent}, covers linked {linked}",
+                            songs.len()
+                        );
+                        log_remote(&line, false);
+                        set_up_next(&app_events, songs);
+                    }
                     Event::Flushed => {
+                        log_remote("phone moved or skipped", false);
                         let _ = app_events.emit("airplay2://flushed", json!({}));
                     }
                     Event::SessionEnded => {
+                        announce(None);
+                        set_up_next(&app_events, Vec::new());
+                        *REMOTE.lock().unwrap() = None;
+                        *OFFERED.lock().unwrap() = None;
+                        let _ = app_events.emit("airplay2://remote", remote_state());
+                        crate::audio::set_app_paused(false);
                         let _ = app_events.emit(
                             "airplay2://session",
                             json!({ "active": false }),
@@ -408,7 +625,9 @@ pub fn start(app: AppHandle) -> anyhow::Result<()> {
             }
         }
         let _ = SHUTDOWN_TX.lock().unwrap().take();
+        LISTENER_ACTIVE.store(false, Ordering::SeqCst);
         RUNNING.store(false, Ordering::SeqCst);
+        SHUTDOWN_NOTIFY.notify_waiters();
         let _ = app_clone.emit("airplay2://session", json!({ "active": false }));
         crate::discovery::note_client_disconnected();
         crate::discovery::emit_devices();
@@ -472,23 +691,57 @@ mod tests {
         assert!((db_to_pct(-15.0) - 0.5).abs() < 1e-4);
     }
 
+    #[test]
+    fn test_build_airplay2_config_preserves_transient_pairing_and_clears_hk_mfi() {
+        let temp_dir = std::env::temp_dir().join(format!("mirr-cfg-test-{}", uuid::Uuid::new_v4()));
+        let _ = std::fs::create_dir_all(&temp_dir);
+        let id_path = temp_dir.join("id");
+        let base = Receiver::builder()
+            .name("Base")
+            .port(7000)
+            .identity_path(&id_path)
+            .advertise(false)
+            .build()
+            .expect("base receiver");
+        let atmos_caps = crate::audio::SpatialCapabilities {
+            is_spatial_supported: true,
+            is_dolby_atmos: true,
+            max_channels: 8,
+            spatial_technology: "Dolby Atmos".to_string(),
+            active_format: "DolbyAtmosForSpeakers".to_string(),
+        };
+        let cfg = build_airplay2_config("Mirr (Dolby Atmos)", base.config(), &atmos_caps);
+        assert_eq!(cfg.name, "Mirr (Dolby Atmos)");
+        assert_eq!(cfg.model, "OpenAirPlay2,1");
+        assert_eq!(cfg.features, 0x0001_8340_405F_CA00);
+        assert_eq!(cfg.features & (1 << 46), 0, "Must not set HomeKit pairing bit 46");
+        assert_eq!(cfg.features & (1 << 51), 0, "Must not set MFi bit 51");
+        assert_eq!(cfg.features & (1 << 56), 0, "Must not set custom bit 56");
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
     #[tokio::test]
     async fn test_airplay2_receiver_http_info_end_to_end() {
         let temp_dir = std::env::temp_dir().join(format!("mirr-info-test-{}", uuid::Uuid::new_v4()));
         let _ = std::fs::create_dir_all(&temp_dir);
         let id_path = temp_dir.join("id");
 
+        let base = Receiver::builder()
+            .name("Mirr Atmos Test Info")
+            .port(0)
+            .identity_path(&id_path)
+            .advertise(false)
+            .build()
+            .expect("base receiver");
         let identity = Identity::load_or_create(&id_path).expect("Identity create");
-        let config = openairplay2::Config {
-            name: "Mirr Atmos Test Info".to_string(),
-            port: 7009,
-            mac: [0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc],
-            model: "AudioAccessory6,1".to_string(),
-            source_version: "366.0".to_string(),
-            features: 0x0109_C340_405F_CA00,
-            status_flags: 0x4,
-            password: None,
+        let atmos_caps = crate::audio::SpatialCapabilities {
+            is_spatial_supported: true,
+            is_dolby_atmos: true,
+            max_channels: 8,
+            spatial_technology: "Dolby Atmos".to_string(),
+            active_format: "DolbyAtmosForSpeakers".to_string(),
         };
+        let config = build_airplay2_config("Mirr (Dolby Atmos)", base.config(), &atmos_caps);
 
         let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
         let (event_tx, _event_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -499,7 +752,8 @@ mod tests {
             fn flush(&mut self) {}
         }
 
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:7009").await.expect("bind listener");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind listener");
+        let bound_port = listener.local_addr().unwrap().port();
 
         let context = Arc::new(Context {
             config: config.clone(),
@@ -520,7 +774,7 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let mut stream = tokio::net::TcpStream::connect("127.0.0.1:7009").await.expect("connect directly to receiver port 7009");
+        let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", bound_port)).await.expect("connect directly to receiver");
         stream.write_all(b"GET /info HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").await.expect("write request");
 
         let mut buf = vec![0u8; 4096];
@@ -541,13 +795,234 @@ mod tests {
             .expect("Failed to parse binary plist from /info body");
         let dict = plist_val.as_dictionary().expect("Expected plist dictionary");
 
-        assert_eq!(dict.get("model").and_then(|v| v.as_string()), Some("AudioAccessory6,1"));
+        assert_eq!(dict.get("model").and_then(|v| v.as_string()), Some("OpenAirPlay2,1"));
         let features = dict.get("features").and_then(|v| v.as_unsigned_integer()).expect("features integer");
-        const ATMOS_BIT: u64 = 1 << 56;
-        const SPATIAL_BIT: u64 = 1 << 51;
-        assert_eq!(features & ATMOS_BIT, ATMOS_BIT, "Dolby Atmos bit (56) must be set in /info features");
-        assert_eq!(features & SPATIAL_BIT, SPATIAL_BIT, "Spatial Audio bit (51) must be set in /info features");
+        assert_eq!(features, 0x0001_8340_405F_CA00);
+        assert_eq!(features & (1 << 46), 0);
+        assert_eq!(features & (1 << 51), 0);
 
+        let _ = shutdown_tx.send(());
+        let _ = task.await;
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[tokio::test]
+    async fn test_airplay2_ipv4_setup_phase1_and_phase2_succeeds() {
+        let temp_dir = std::env::temp_dir().join(format!("mirr-setup-test-{}", uuid::Uuid::new_v4()));
+        let _ = std::fs::create_dir_all(&temp_dir);
+        let id_path = temp_dir.join("id");
+
+        let base = Receiver::builder()
+            .name("Mirr (Dolby Atmos)")
+            .port(0)
+            .identity_path(&id_path)
+            .advertise(false)
+            .build()
+            .expect("base receiver");
+        let identity = Identity::load_or_create(&id_path).expect("Identity create");
+        let atmos_caps = crate::audio::SpatialCapabilities {
+            is_spatial_supported: true,
+            is_dolby_atmos: true,
+            max_channels: 8,
+            spatial_technology: "Dolby Atmos".to_string(),
+            active_format: "DolbyAtmosForSpeakers".to_string(),
+        };
+        let config = build_airplay2_config("Mirr (Dolby Atmos)", base.config(), &atmos_caps);
+
+        let std_listener = bind_airplay2_listener(0).expect("bind IPv4 listener");
+        let bound_port = std_listener.local_addr().unwrap().port();
+        let listener = tokio::net::TcpListener::from_std(std_listener).expect("tokio listener");
+
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+        let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
+
+        struct NoopSink;
+        impl openairplay2::AudioSink for NoopSink {
+            fn write(&mut self, _pcm: &[i16]) {}
+            fn flush(&mut self) {}
+        }
+
+        let context = Arc::new(Context {
+            config,
+            identity,
+            sink_factory: Arc::new(|_, _| Box::new(NoopSink)),
+            events: event_tx,
+        });
+
+        let task = tokio::spawn(async move {
+            tokio::select! {
+                _ = serve(listener, context) => {}
+                _ = shutdown_rx => {}
+            }
+        });
+
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", bound_port))
+            .await
+            .expect("connect over IPv4");
+
+        async fn read_rtsp_plain(stream: &mut tokio::net::TcpStream) -> (String, Vec<u8>) {
+            let mut raw = Vec::new();
+            let mut tmp = [0u8; 4096];
+            loop {
+                let n = stream.read(&mut tmp).await.expect("read");
+                assert!(n > 0, "unexpected EOF reading plain RTSP response");
+                raw.extend_from_slice(&tmp[..n]);
+                if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let hdr = String::from_utf8_lossy(&raw[..pos]).into_owned();
+                    let cl = hdr
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            if k.trim().eq_ignore_ascii_case("Content-Length") {
+                                v.trim().parse::<usize>().ok()
+                            } else {
+                                None
+                            }
+                        })
+                        .unwrap_or(0);
+                    let total = pos + 4 + cl;
+                    while raw.len() < total {
+                        let m = stream.read(&mut tmp).await.expect("read body");
+                        assert!(m > 0, "unexpected EOF reading body");
+                        raw.extend_from_slice(&tmp[..m]);
+                    }
+                    return (hdr, raw[pos + 4..total].to_vec());
+                }
+            }
+        }
+
+        // 1. Transient pair-setup M1 -> M2
+        let mut m1 = openairplay2::tlv::Tlv::new();
+        m1.put_u8(openairplay2::tlv::ty::STATE, 1)
+            .put_u8(openairplay2::tlv::ty::METHOD, 0)
+            .put_u8(openairplay2::tlv::ty::FLAGS, 0x10);
+        let m1_body = m1.encode();
+        let req1 = format!(
+            "POST /pair-setup HTTP/1.1\r\nCSeq: 1\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\n\r\n",
+            m1_body.len()
+        );
+        stream.write_all(req1.as_bytes()).await.unwrap();
+        stream.write_all(&m1_body).await.unwrap();
+        let (hdr1, body1) = read_rtsp_plain(&mut stream).await;
+        assert!(hdr1.starts_with("HTTP/1.1 200 OK"), "M2 failed: {hdr1}");
+        let m2 = openairplay2::tlv::Tlv::decode(&body1).unwrap();
+
+        // 2. Transient pair-setup M3 -> M4
+        let mut client = openairplay2::srp::SrpClient::new("3939");
+        let proof = client.process(
+            m2.get(openairplay2::tlv::ty::SALT).unwrap(),
+            m2.get(openairplay2::tlv::ty::PUBLIC_KEY).unwrap(),
+        );
+        let mut m3 = openairplay2::tlv::Tlv::new();
+        m3.put_u8(openairplay2::tlv::ty::STATE, 3)
+            .put(openairplay2::tlv::ty::PUBLIC_KEY, client.public_a())
+            .put(openairplay2::tlv::ty::PROOF, proof.to_vec());
+        let m3_body = m3.encode();
+        let req2 = format!(
+            "POST /pair-setup HTTP/1.1\r\nCSeq: 2\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\n\r\n",
+            m3_body.len()
+        );
+        stream.write_all(req2.as_bytes()).await.unwrap();
+        stream.write_all(&m3_body).await.unwrap();
+        let (hdr2, body2) = read_rtsp_plain(&mut stream).await;
+        assert!(hdr2.starts_with("HTTP/1.1 200 OK"), "M4 failed: {hdr2}");
+        let m4 = openairplay2::tlv::Tlv::decode(&body2).unwrap();
+        assert!(client.verify_hamk(m4.get(openairplay2::tlv::ty::PROOF).unwrap(), &proof));
+
+        let shared_secret = client.session_key().expect("shared secret");
+        let (mut enc, mut dec) = openairplay2::cipher::sender_control_channel(shared_secret);
+
+        async fn send_enc_rtsp(
+            stream: &mut tokio::net::TcpStream,
+            enc: &mut openairplay2::cipher::Encryptor,
+            dec: &mut openairplay2::cipher::Decryptor,
+            header_prefix: &str,
+            body: &[u8],
+        ) -> (String, Vec<u8>) {
+            let mut req = header_prefix.as_bytes().to_vec();
+            req.extend_from_slice(body);
+            stream.write_all(&enc.encrypt(&req)).await.unwrap();
+
+            let mut cipher_buf = Vec::new();
+            let mut plain_buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            loop {
+                let n = stream.read(&mut tmp).await.expect("read encrypted resp");
+                assert!(n > 0, "EOF waiting for encrypted response");
+                cipher_buf.extend_from_slice(&tmp[..n]);
+                let (pt, used) = dec.decrypt_available(&cipher_buf).expect("decrypt failed");
+                cipher_buf.drain(..used);
+                plain_buf.extend_from_slice(&pt);
+                if let Some(pos) = plain_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let hdr = String::from_utf8_lossy(&plain_buf[..pos]).into_owned();
+                    let cl = hdr
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            if k.trim().eq_ignore_ascii_case("Content-Length") {
+                                v.trim().parse::<usize>().ok()
+                            } else {
+                                None
+                            }
+                        })
+                        .unwrap_or(0);
+                    if plain_buf.len() >= pos + 4 + cl {
+                        return (hdr, plain_buf[pos + 4..pos + 4 + cl].to_vec());
+                    }
+                }
+            }
+        }
+
+        // 3. Encrypted SETUP phase 1 (must succeed on Windows with native IPv4, NOT 10049!)
+        let mut p1_dict = plist::Dictionary::new();
+        p1_dict.insert("timingProtocol".into(), plist::Value::String("PTP".into()));
+        let mut p1_body = Vec::new();
+        plist::Value::Dictionary(p1_dict).to_writer_binary(&mut p1_body).unwrap();
+        let p1_hdr_req = format!(
+            "SETUP rtsp://127.0.0.1/session RTSP/1.0\r\nCSeq: 3\r\nContent-Type: application/x-apple-binary-plist\r\nContent-Length: {}\r\n\r\n",
+            p1_body.len()
+        );
+        let (p1_hdr, p1_resp_body) = send_enc_rtsp(&mut stream, &mut enc, &mut dec, &p1_hdr_req, &p1_body).await;
+        assert!(p1_hdr.starts_with("RTSP/1.0 200 OK"), "SETUP phase 1 failed: {p1_hdr}");
+        let p1_plist = plist::Value::from_reader(std::io::Cursor::new(p1_resp_body)).unwrap();
+        let p1_map = p1_plist.as_dictionary().unwrap();
+        assert!(p1_map.get("eventPort").and_then(|v| v.as_unsigned_integer()).unwrap_or(0) > 0);
+        let peer_addrs = p1_map
+            .get("timingPeerInfo")
+            .and_then(|v| v.as_dictionary())
+            .and_then(|d| d.get("Addresses"))
+            .and_then(|v| v.as_array())
+            .unwrap();
+        let addr_str = peer_addrs[0].as_string().unwrap();
+        assert_eq!(addr_str, "127.0.0.1", "Expected pure IPv4 address, got {addr_str}");
+        assert!(!addr_str.contains("::ffff:"));
+
+        // 4. Encrypted SETUP phase 2 (buffered audio stream)
+        let mut stream_dict = plist::Dictionary::new();
+        stream_dict.insert("type".into(), plist::Value::Integer(103u64.into()));
+        stream_dict.insert("audioFormat".into(), plist::Value::Integer(0x400000u64.into()));
+        stream_dict.insert("shk".into(), plist::Value::Data(vec![7u8; 32]));
+        let mut p2_dict = plist::Dictionary::new();
+        p2_dict.insert("streams".into(), plist::Value::Array(vec![plist::Value::Dictionary(stream_dict)]));
+        let mut p2_body = Vec::new();
+        plist::Value::Dictionary(p2_dict).to_writer_binary(&mut p2_body).unwrap();
+        let p2_hdr_req = format!(
+            "SETUP rtsp://127.0.0.1/session RTSP/1.0\r\nCSeq: 4\r\nContent-Type: application/x-apple-binary-plist\r\nContent-Length: {}\r\n\r\n",
+            p2_body.len()
+        );
+        let (p2_hdr, p2_resp_body) = send_enc_rtsp(&mut stream, &mut enc, &mut dec, &p2_hdr_req, &p2_body).await;
+        assert!(p2_hdr.starts_with("RTSP/1.0 200 OK"), "SETUP phase 2 failed: {p2_hdr}");
+        let p2_plist = plist::Value::from_reader(std::io::Cursor::new(p2_resp_body)).unwrap();
+        let streams = p2_plist.as_dictionary().unwrap().get("streams").unwrap().as_array().unwrap();
+        let s0 = streams[0].as_dictionary().unwrap();
+        assert!(s0.get("dataPort").and_then(|v| v.as_unsigned_integer()).unwrap_or(0) > 0);
+        assert!(s0.get("controlPort").and_then(|v| v.as_unsigned_integer()).unwrap_or(0) > 0);
+
+        let started = event_rx.recv().await.expect("SessionStarted event");
+        assert!(matches!(started, Event::SessionStarted { .. }), "Expected SessionStarted, got {started:?}");
+
+        drop(stream);
         let _ = shutdown_tx.send(());
         let _ = task.await;
         let _ = std::fs::remove_dir_all(&temp_dir);

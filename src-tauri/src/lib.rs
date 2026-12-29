@@ -11,8 +11,20 @@ pub mod embed;
 pub mod engines;
 pub mod localsend;
 pub mod nowplaying;
+pub mod shell;
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use tauri::menu::{Menu, MenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{Emitter, Manager};
+
+static FORCE_QUIT: AtomicBool = AtomicBool::new(false);
+
+#[cfg(all(windows, target_env = "msvc"))]
+#[link_section = ".drectve"]
+#[used]
+static COFF_LINKER_DIRECTIVE: [u8; 168] = *b" /manifestdependency:\"type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\" ";
+
 
 #[tauri::command]
 fn device_name() -> String {
@@ -135,6 +147,9 @@ fn update_settings(
     prefer_dolby_atmos: Option<bool>,
     show_transport_controls: Option<bool>,
     receiver_mode: Option<String>,
+    iphone_volume_step: Option<u32>,
+    bg_theme: Option<String>,
+    close_action: Option<String>,
 ) -> Result<engines::EngineConfig, String> {
     let cfg = if let Some(c) = config {
         c
@@ -150,6 +165,9 @@ fn update_settings(
         if let Some(pda) = prefer_dolby_atmos { c.prefer_dolby_atmos = pda; }
         if let Some(stc) = show_transport_controls { c.show_transport_controls = stc; }
         if let Some(rm) = receiver_mode { c.receiver_mode = rm; }
+        if let Some(ivs) = iphone_volume_step { c.iphone_volume_step = ivs; }
+        if let Some(bt) = bg_theme { c.bg_theme = bt; }
+        if let Some(ca) = close_action { c.close_action = ca; }
         c
     };
     let should_restart = restart_receiver.unwrap_or(false);
@@ -162,14 +180,24 @@ fn update_settings(
     if should_restart {
         if saved.receiver_mode != "airplay2" {
             engines::stop_airplay_receiver(&app);
-            let _ = engines::start_airplay_receiver(&app);
+            if let Err(e) = engines::start_airplay_receiver(&app) {
+                let _ = app.emit(
+                    "airplay://status",
+                    serde_json::json!({ "state": "error", "detail": e.to_string() }),
+                );
+            }
         } else {
             engines::stop_airplay_receiver(&app);
         }
 
         if saved.receiver_mode != "airplay1" {
             engines::stop_airplay2_receiver(&app);
-            let _ = engines::start_airplay2_receiver(&app);
+            if let Err(e) = engines::start_airplay2_receiver(&app) {
+                let _ = app.emit(
+                    "airplay2://status",
+                    serde_json::json!({ "state": "error", "detail": e.to_string() }),
+                );
+            }
         } else {
             engines::stop_airplay2_receiver(&app);
         }
@@ -181,36 +209,6 @@ fn update_settings(
 fn set_always_on_top(app: tauri::AppHandle, on_top: bool) -> Result<(), String> {
     if let Some(win) = app.get_webview_window("main") {
         win.set_always_on_top(on_top).map_err(|e| e.to_string())?;
-    }
-    Ok(())
-}
-
-#[tauri::command]
-fn set_pip_mode(app: tauri::AppHandle, pip: bool, restore_always_on_top: bool) -> Result<(), String> {
-    let Some(win) = app.get_webview_window("main") else {
-        return Err("main window not found".into());
-    };
-    if pip {
-        let _ = win.unmaximize();
-        let _ = win.set_min_size(Some(tauri::Size::Logical(tauri::LogicalSize {
-            width: 220.0,
-            height: 200.0,
-        })));
-        let _ = win.set_size(tauri::Size::Logical(tauri::LogicalSize {
-            width: 320.0,
-            height: 320.0,
-        }));
-        let _ = win.set_always_on_top(true);
-    } else {
-        let _ = win.set_always_on_top(restore_always_on_top);
-        let _ = win.set_min_size(Some(tauri::Size::Logical(tauri::LogicalSize {
-            width: 920.0,
-            height: 620.0,
-        })));
-        let _ = win.set_size(tauri::Size::Logical(tauri::LogicalSize {
-            width: 1180.0,
-            height: 760.0,
-        }));
     }
     Ok(())
 }
@@ -256,40 +254,80 @@ async fn dacp_command(cmd: String) -> Result<u16, String> {
 
 #[tauri::command]
 fn audio_get_volume() -> Result<f32, String> {
-    let cfg = engines::get_config();
-    let dev_id = if cfg.audio_output_device == "default" || cfg.audio_output_device.is_empty() {
-        None
-    } else {
-        Some(cfg.audio_output_device.as_str())
-    };
-    audio::get_volume(dev_id)
+    let dev_id = audio::effective_audio_device_id();
+    audio::get_volume(dev_id.as_deref())
 }
 
 #[tauri::command]
 fn audio_set_volume(pct: f32) -> Result<(), String> {
-    let cfg = engines::get_config();
-    let dev_id = if cfg.audio_output_device == "default" || cfg.audio_output_device.is_empty() {
-        None
-    } else {
-        Some(cfg.audio_output_device.as_str())
-    };
-    audio::set_volume(pct, dev_id)
+    let dev_id = audio::effective_audio_device_id();
+    audio::set_volume(pct, dev_id.as_deref())
 }
 
 #[tauri::command]
 async fn dacp_set_volume(pct: f32) -> Result<u16, String> {
-    // 1. Directly adjust Windows audio endpoint volume on the active/selected playback device
-    let cfg = engines::get_config();
-    let dev_id = if cfg.audio_output_device == "default" || cfg.audio_output_device.is_empty() {
-        None
-    } else {
-        Some(cfg.audio_output_device.as_str())
-    };
-    let _ = audio::set_volume(pct, dev_id);
+    // 1. Adjust Mirr's per-app audio volume (never touches Windows system master volume)
+    let dev_id = audio::effective_audio_device_id();
+    if let Err(e) = audio::set_volume(pct, dev_id.as_deref()) {
+        eprintln!("[dacp] dacp_set_volume: failed to set Mirr app volume: {e}");
+    }
 
     // 2. Also send DACP volume command to the connected Apple device if DACP is active
-    let _ = dacp::set_volume(pct).await;
-    Ok(200)
+    match dacp::set_volume(pct).await {
+        Ok(code) => Ok(code),
+        Err(e) => {
+            eprintln!("[dacp] dacp_set_volume: failed to send DACP volume: {e}");
+            Ok(200)
+        }
+    }
+}
+
+#[tauri::command]
+fn airplay2_set_paused(app: tauri::AppHandle, paused: bool) -> bool {
+    audio::set_app_paused(paused);
+    let _ = app.emit("airplay2://paused", serde_json::json!({ "paused": paused }));
+    nowplaying::airplay2_paused(&app, paused);
+    paused
+}
+
+/// Control the phone's player in an AirPlay 2 session. The names are matched
+/// here and never passed on.
+#[tauri::command]
+async fn airplay2_remote(cmd: String) -> Result<u16, String> {
+    use openairplay2::RemoteCommand as Cmd;
+    let command = match cmd.as_str() {
+        "play" => Cmd::Play,
+        "pause" => Cmd::Pause,
+        "next" => Cmd::NextTrack,
+        "previous" => Cmd::PreviousTrack,
+        _ => return Err(format!("command not allowed: {cmd}")),
+    };
+    if command == Cmd::Play {
+        audio::set_app_paused(false); // in case the pause was only on this side
+    }
+    airplay2::remote_send(command).await
+}
+
+/// Move the phone's player to a position in the current song.
+#[tauri::command]
+async fn airplay2_seek(seconds: f64) -> Result<u16, String> {
+    // Also rejects NaN, which no range contains.
+    if !(0.0..=604_800.0).contains(&seconds) {
+        return Err("invalid position".into());
+    }
+    let position = std::time::Duration::from_secs_f64(seconds);
+    airplay2::remote_send(openairplay2::RemoteCommand::SeekTo(position)).await
+}
+
+#[tauri::command]
+fn airplay2_remote_state() -> serde_json::Value {
+    airplay2::remote_state()
+}
+
+/// The songs after the current one: [{ title, artist, cover }], soonest first.
+#[tauri::command]
+fn airplay2_up_next() -> serde_json::Value {
+    airplay2::up_next()
 }
 
 #[tauri::command]
@@ -317,6 +355,16 @@ fn stop_aircast() {
     engines::stop_aircast();
 }
 
+/// Volume of the speaker being cast to. Quietly ignores a speaker that isn't
+/// the current one, so a late slider event can't change the wrong device.
+#[tauri::command(async)]
+fn aircast_set_volume(target: String, volume: u8) -> Result<(), String> {
+    if aircast::cast_sender::current_target().as_deref() != Some(target.as_str()) {
+        return Ok(());
+    }
+    aircast::cast_sender::set_volume(f32::from(volume.min(100)) / 100.0).map_err(|e| e.to_string())
+}
+
 #[tauri::command]
 fn aircast_state() -> serde_json::Value {
     aircast::aircast_state()
@@ -342,7 +390,19 @@ fn scrcpy_status() -> bool {
     aircast::scrcpy::is_scrcpy_running()
 }
 
+/// Android mirroring needs scrcpy, which Mirr doesn't bundle.
 #[tauri::command]
+fn scrcpy_installed(app: tauri::AppHandle) -> bool {
+    aircast::scrcpy::find_scrcpy(Some(&app)).is_some()
+}
+
+/// Size of the picture the phone last sent, for a page that attaches late.
+#[tauri::command]
+fn mirror_size() -> Option<(u32, u32)> {
+    engines::video_size()
+}
+
+#[tauri::command(async)]
 fn scrcpy_list_devices(app: tauri::AppHandle) -> Vec<aircast::scrcpy::AdbDevice> {
     aircast::scrcpy::list_adb_devices(Some(&app))
 }
@@ -397,23 +457,41 @@ fn mirror_active() -> bool {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // MIRR_OFFLINE=1 opens no network ports, for trying the interface out
+    // beside a running Mirr.
+    let offline = std::env::var_os("MIRR_OFFLINE").is_some();
+    #[cfg(windows)]
+    let Some(show_requests) = shell::first_copy(offline) else {
+        return;
+    };
     #[cfg(windows)]
     unsafe {
         let _ = windows::Win32::System::Console::FreeConsole();
     }
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
-        .setup(|app| {
+        .setup(move |app| {
             // Set AppHandle for live discovery event emission
             discovery::set_app_handle(app.handle().clone());
-            // mDNS discovery of AirPlay screen receivers + RAOP audio targets
-            if let Err(e) = discovery::start() {
-                eprintln!("[discovery] {e}");
+            #[cfg(windows)]
+            show_requests.answer(app.handle().clone());
+            // Sync persisted broadcast name with LocalSend before starting discovery
+            let initial_cfg = engines::get_config();
+            if initial_cfg.broadcast_name != "Mirr" {
+                localsend::set_custom_alias(Some(initial_cfg.broadcast_name));
+            } else {
+                localsend::set_custom_alias(None);
             }
-            // LocalSend multicast discovery + HTTP receive server
-            localsend::start(app.handle().clone());
-            // AirCast: HTTP chunked stream server, Google Cast discovery, DIAL/SSDP responders
-            aircast::init(&app.handle().clone());
+            if !offline {
+                // mDNS discovery of AirPlay screen receivers + RAOP audio targets
+                if let Err(e) = discovery::start() {
+                    eprintln!("[discovery] {e}");
+                }
+                // LocalSend multicast discovery + HTTP receive server
+                localsend::start(app.handle().clone());
+                // AirCast: HTTP chunked stream server, Google Cast discovery, DIAL/SSDP responders
+                aircast::init(&app.handle().clone());
+            }
             // Windows audio output device watcher & auto-switching
             audio::ensure_watcher(app.handle().clone());
             // Auto-start engines based on configured receiver_mode
@@ -433,7 +511,7 @@ pub fn run() {
             let handle_a2 = app.handle().clone();
             std::thread::spawn(move || {
                 let cfg = engines::get_config();
-                if cfg.receiver_mode != "airplay1" {
+                if cfg.receiver_mode != "airplay1" && !offline {
                     if let Err(e) = engines::start_airplay2_receiver(&handle_a2) {
                         let _ = handle_a2.emit(
                             "airplay2://status",
@@ -442,15 +520,90 @@ pub fn run() {
                     }
                 }
             });
+            // System tray icon so closing to tray keeps Mirr accessible and running quietly
+            let show_item = MenuItem::with_id(app, "tray_show", "Show Mirr", true, None::<&str>)?;
+            let quit_item = MenuItem::with_id(app, "tray_quit", "Quit Mirr", true, None::<&str>)?;
+            let tray_menu = Menu::with_items(app, &[&show_item, &quit_item])?;
+            let mut tray_builder = TrayIconBuilder::with_id("mirr-tray")
+                .tooltip("Mirr — AirPlay & LocalSend")
+                .menu(&tray_menu)
+                .show_menu_on_left_click(false)
+                .on_menu_event(|app, event| match event.id.as_ref() {
+                    "tray_show" => {
+                        if let Some(win) = app.get_webview_window("main") {
+                            let _ = win.show();
+                            let _ = win.unminimize();
+                            let _ = win.set_focus();
+                        }
+                    }
+                    "tray_quit" => {
+                        FORCE_QUIT.store(true, Ordering::SeqCst);
+                        engines::shutdown_all();
+                        app.exit(0);
+                    }
+                    _ => {}
+                })
+                .on_tray_icon_event(|tray, event| {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = event
+                    {
+                        let app = tray.app_handle();
+                        if let Some(win) = app.get_webview_window("main") {
+                            let _ = win.show();
+                            let _ = win.unminimize();
+                            let _ = win.set_focus();
+                        }
+                    }
+                });
+            if let Some(icon) = app.default_window_icon().cloned() {
+                tray_builder = tray_builder.icon(icon);
+            }
+            let _ = tray_builder.build(app)?;
+
             Ok(())
         })
-        .on_window_event(|_window, event| match event {
-            // kill the engines while our window still exists: the mirror video
-            // is a cross-process child of it, and tearing the parent down first
-            // can stall on the engine's window thread
-            tauri::WindowEvent::CloseRequested { .. } => engines::shutdown_all(),
-            tauri::WindowEvent::Destroyed => engines::shutdown_all(),
+        .on_menu_event(|app, event| {
+            if let Some(id) = event.id().as_ref().strip_prefix(shell::MENU_PREFIX) {
+                let _ = app.emit_to("main", "menu://pick", id);
+            }
+        })
+        .on_window_event(|window, event| {
+            // The settings window closes like any other; only the main window
+            // carries the engines and the close-button choice.
+            if window.label() != "main" {
+                return;
+            }
+            match event {
+            // Persist settings on every close attempt, then honor close_action
+            // ("tray" hides to system tray, "minimize" minimizes to taskbar, "quit" exits).
+            tauri::WindowEvent::CloseRequested { api, .. } => {
+                engines::save_config();
+                if !FORCE_QUIT.load(Ordering::SeqCst) {
+                    match engines::get_config().close_action.as_str() {
+                        "tray" => {
+                            api.prevent_close();
+                            let _ = window.hide();
+                            return;
+                        }
+                        "minimize" => {
+                            api.prevent_close();
+                            let _ = window.minimize();
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
+                engines::shutdown_all();
+            }
+            tauri::WindowEvent::Destroyed => {
+                engines::shutdown_all();
+                window.app_handle().exit(0);
+            }
             _ => {}
+            }
         })
         .invoke_handler(tauri::generate_handler![
             device_name,
@@ -465,7 +618,15 @@ pub fn run() {
             get_settings,
             update_settings,
             set_always_on_top,
-            set_pip_mode,
+            shell::set_window_shape,
+            shell::fit_video,
+            shell::bring_forward,
+            shell::hide_window,
+            shell::set_fullscreen,
+            shell::fullscreen_probe,
+            shell::popup_menu,
+            shell::open_settings,
+            shell::accent_color,
             reveal_in_explorer,
             nowplaying_state,
             dacp_state,
@@ -477,15 +638,23 @@ pub fn run() {
             start_aircast,
             stop_aircast,
             aircast_state,
+            aircast_set_volume,
             list_cast_targets,
             scrcpy_start,
             scrcpy_stop,
             scrcpy_status,
             scrcpy_list_devices,
+            scrcpy_installed,
+            mirror_size,
             scrcpy_connect_wireless,
             start_airplay2_receiver,
             stop_airplay2_receiver,
             airplay2_state,
+            airplay2_set_paused,
+            airplay2_remote,
+            airplay2_seek,
+            airplay2_remote_state,
+            airplay2_up_next,
             set_video_rect,
             set_video_visible,
             mirror_active,

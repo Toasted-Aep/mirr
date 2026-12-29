@@ -59,6 +59,10 @@ pub fn set_app_handle(app: tauri::AppHandle) {
     let _ = APP_HANDLE.set(app);
 }
 
+pub fn app_handle() -> Option<tauri::AppHandle> {
+    APP_HANDLE.get().cloned()
+}
+
 pub fn emit_devices() {
     if let Some(app) = APP_HANDLE.get() {
         use tauri::Emitter;
@@ -1074,7 +1078,7 @@ mod tests {
             Some("10.0.0.42".to_string())
         );
         assert_eq!(
-            parse_ip_from_line("connection request from Nicholas's iPhone (iPhone15,4)"),
+            parse_ip_from_line("connection request from Robin's iPhone (iPhone15,4)"),
             None
         );
     }
@@ -1082,12 +1086,12 @@ mod tests {
     #[test]
     fn test_parse_connection_request() {
         let req = parse_connection_request(
-            "connection request from Nicholas's iPhone (iPhone15,4) with deviceID = DA:0E:37:66:8B:4E",
+            "connection request from Robin's iPhone (iPhone15,4) with deviceID = 02:11:22:33:44:55",
         )
         .expect("should parse");
-        assert_eq!(req.name, "Nicholas's iPhone");
+        assert_eq!(req.name, "Robin's iPhone");
         assert_eq!(req.model.as_deref(), Some("iPhone15,4"));
-        assert_eq!(req.device_id.as_deref(), Some("DA:0E:37:66:8B:4E"));
+        assert_eq!(req.device_id.as_deref(), Some("02:11:22:33:44:55"));
 
         let req2 = parse_connection_request(
             "\"nohold\" feature: switch to new connection request from Sarah's iPad",
