@@ -13,11 +13,13 @@ There's no cable, and nothing to install on the phone. Open Screen Mirroring, pi
 You need a 64-bit PC with Windows 11.
 
 1. Download the installer from [the latest release](https://github.com/Toasted-Aep/mirr/releases/latest) and open it. Mirr isn't signed, so Windows may say that it doesn't know the publisher. Choose **More info**, then **Run anyway**.
-2. For the iPhone's screen, install [UxPlay](https://github.com/FDH2/UxPlay) too, then start Mirr again. Music works without it.
+2. For the iPhone's screen, install [UxPlay](https://github.com/FDH2/UxPlay) 1.72 too, then start Mirr again. Music works without it.
 
    ```powershell
-   winget install --id leapbtw.uxplay -e
+   winget install --id leapbtw.uxplay -e --version 1.72.1.3
    ```
+
+   Mirr 1.0.0 can't use UxPlay 2. If you already have it, uninstall it in Windows' settings first.
 
 3. When Windows asks about the firewall, allow Mirr and UxPlay on private networks.
 

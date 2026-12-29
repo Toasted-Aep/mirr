@@ -34,7 +34,7 @@ if (Test-Path "C:\Program Files (x86)\uxplay-windows\_internal\bin\uxplay.exe") 
     Write-Host "UxPlay present." -ForegroundColor Green
 } else {
     Write-Host "Installing UxPlay via winget..." -ForegroundColor Yellow
-    winget install --id leapbtw.uxplay -e --accept-source-agreements --accept-package-agreements
+    winget install --id leapbtw.uxplay -e --version 1.72.1.3 --accept-source-agreements --accept-package-agreements
 }
 
 # 4) Firewall: allow the AirPlay engine (mirroring uses inbound TCP+UDP)
