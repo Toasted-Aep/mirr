@@ -5,6 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <meta name="color-scheme" content="light dark">
 <title>Mirr</title>
+<link rel="stylesheet" href="glass/liquid-glass.css">
 <link rel="stylesheet" href="styles.css">
 </head>
 <body data-mode="wait">
@@ -17,6 +18,7 @@
   <symbol id="i-min" viewBox="0 0 16 16"><path d="M3.500 8h9"/></symbol>
   <symbol id="i-x" viewBox="0 0 16 16"><path d="m4 4 8 8M12 4l-8 8"/></symbol>
   <symbol id="i-lyrics" viewBox="0 0 16 16"><path d="M2.500 3h11v8H8l-3 2.500V11H2.500ZM5.200 5.800h5.600M5.200 8.200h3.600"/></symbol>
+  <symbol id="i-queue" viewBox="0 0 16 16"><path d="M2.500 4h11M2.500 8h11M2.500 12h6.500"/></symbol>
   <symbol id="i-play" viewBox="0 0 24 24"><path d="M8 5v14l11-7Z"/></symbol>
   <symbol id="i-pause" viewBox="0 0 24 24"><path d="M7 5h4v14H7zM13 5h4v14h-4z"/></symbol>
   <symbol id="i-prev" viewBox="0 0 24 24"><path d="M19 6v12l-9-6ZM6 6h2.500v12H6z"/></symbol>
@@ -26,14 +28,16 @@
 <header class="strip" data-tauri-drag-region>
   <div class="tools" id="tools">
     <button id="volBtn" type="button" title="Volume" aria-label="Volume" aria-expanded="false"><svg><use id="volIcon" href="#i-vol"/></svg></button>
-    <input id="vol" type="range" min="0" max="100" value="70" aria-label="Volume" hidden>
+    <input id="vol" type="range" min="0" max="100" value="100" aria-label="Volume" hidden>
     <button id="pinBtn" type="button" title="Keep on top" aria-label="Keep on top" aria-pressed="false"><svg><use href="#i-pin"/></svg></button>
     <button id="fullBtn" type="button" title="Full screen (F11)" aria-label="Full screen" aria-pressed="false"><svg><use href="#i-full"/></svg></button>
   </div>
   <div class="note" id="stripNote" data-tauri-drag-region role="status"></div>
-  <button id="moreBtn" type="button" title="More" aria-label="More" aria-haspopup="menu"><svg><use href="#i-dots"/></svg></button>
+  <div class="wins" id="wins">
+  <button id="moreBtn" type="button" title="More" aria-label="More" aria-haspopup="menu" aria-expanded="false"><svg><use href="#i-dots"/></svg></button>
   <button id="minBtn" type="button" title="Minimise" aria-label="Minimise"><svg><use href="#i-min"/></svg></button>
   <button id="closeBtn" class="close" type="button" title="Close" aria-label="Close"><svg><use href="#i-x"/></svg></button>
+  </div>
 </header>
 
 <main>
@@ -58,25 +62,26 @@
 
   <section class="music" id="music">
     <div class="cover" id="cover" data-tauri-drag-region></div>
-    <ol class="queue" id="queue" aria-label="Next songs" tabindex="0" hidden></ol>
-    <div class="lyrics" id="lyrics" role="region" aria-label="Lyrics" tabindex="0" hidden></div>
-    <div class="song" id="song">
+    <div class="song lg" id="song" data-tone="dark" data-lg-tone="dark">
       <b id="songTitle"></b>
       <span id="songArtist"></span>
+      <ol class="queue" id="queue" aria-label="Next songs" tabindex="0" hidden></ol>
+      <div class="lyrics" id="lyrics" role="region" aria-label="Lyrics" tabindex="0" hidden></div>
       <input class="bar" id="songBar" type="range" min="0" max="1" step="1" value="0" aria-label="Position in the song" disabled>
       <div class="times" id="songTimes"><span id="songAt">0:00</span><span id="songNote" role="status"></span><span id="songLen">0:00</span></div>
       <div class="keys" id="keys">
+        <button id="queueBtn" type="button" title="Next songs" aria-label="Next songs" aria-expanded="false" aria-controls="queue" hidden><svg><use href="#i-queue"/></svg></button>
         <button id="prevBtn" type="button" title="Previous track" aria-label="Previous track"><svg><use href="#i-prev"/></svg></button>
         <button id="playBtn" type="button" title="Pause" aria-label="Pause"><svg><use id="playIcon" href="#i-pause"/></svg></button>
         <button id="nextBtn" type="button" title="Next track" aria-label="Next track"><svg><use href="#i-next"/></svg></button>
         <button id="lyricsBtn" type="button" title="Lyrics" aria-label="Lyrics" aria-expanded="false" aria-controls="lyrics"><svg><use href="#i-lyrics"/></svg></button>
       </div>
-      <button class="after" id="after" type="button" aria-expanded="false" aria-controls="queue" hidden><span>Next</span><b id="afterTitle"></b><i id="afterArtist"></i></button>
     </div>
   </section>
 </main>
 
 <div class="menu" id="demoMenu" role="menu" hidden></div>
+<script src="glass/liquid-glass.js"></script>
 <script src="common.js"></script>
 <script src="app.js"></script>
 </body>

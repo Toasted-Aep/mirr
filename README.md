@@ -19,7 +19,7 @@ You need a 64-bit PC with Windows 11.
    winget install --id leapbtw.uxplay -e --version 1.72.1.3
    ```
 
-   Mirr 1.0.0 can't use UxPlay 2. If you already have it, uninstall it in Windows' settings first.
+   Mirr 1.0.1 can also use UxPlay 2, but that's new and hasn't been tried with a real iPhone. If you have both, Mirr takes 1.72.
 
 3. When Windows asks about the firewall, allow Mirr and UxPlay on private networks.
 
@@ -48,7 +48,7 @@ Both need to be on the same network. After that you can close the window: Mirr w
 In a music app, tap AirPlay and pick the Mirr with something after its name, like **Mirr Audio** or **Mirr (Dolby Atmos)**. Your PC plays the song and shows its cover.
 
 - **Play, pause, skip and move within the song** from the PC, when the app on the phone allows it.
-- **Next songs:** click the line under the buttons to see what's coming. It works with Apple Music. Other apps may not share their list.
+- **Next songs:** click the list icon beside the buttons to see what's coming. It works with Apple Music. Other apps may not share their list.
 - **Lyrics:** click the speech bubble, and the line being sung lights up.
 - **Speakers:** choose where the sound comes from in the settings.
 
@@ -93,6 +93,7 @@ Mirr is written in Rust with Tauri 2, and its window is plain HTML, CSS and Java
 | `src-tauri/src/engines.rs`, `embed.rs` | Running UxPlay, and fitting its picture into the window |
 | `src-tauri/src/airplay2` | Receiving music |
 | `src-tauri/vendor/openairplay2` | The AirPlay 2 receiver, with the phone's controls and next songs added |
+| `src-tauri/vendor/mdns-sd` | The library that finds devices and announces Mirr, with a crash and its way of asking fixed |
 | `src-tauri/src/aircast` | Google Cast speakers and Android phones |
 | `src-tauri/src/localsend.rs` | Sending and receiving files |
 
@@ -103,6 +104,8 @@ Mirr is written in Rust with Tauri 2, and its window is plain HTML, CSS and Java
 Mirr is [MIT-licensed](LICENSE). It isn't made or approved by Apple.
 
 - The AirPlay 2 receiver is a changed copy of [openairplay2](https://github.com/st3fan/openairplay2) by Stefan Arentz, also MIT. It holds a few tables of data that come from Apple's FairPlay, which the MIT licence doesn't cover. [Its notice](src-tauri/vendor/openairplay2/NOTICE.md) says more.
+- The library that finds devices is a changed copy of [mdns-sd](https://github.com/keepsimple1/mdns-sd), MIT or Apache 2.0.
+- The glass on the music screen, the menu and the settings is [liquid-glass](https://github.com/This-is-NOREAL/liquid-glass), also MIT. [Its licence](src/glass/LICENSE) lies beside it.
 - The other parts inside Mirr, and their licences, are in [THIRD-PARTY-LICENSES.txt](THIRD-PARTY-LICENSES.txt).
 - UxPlay and GStreamer are GPL. They aren't part of Mirr or its installer, and run as separate programs.
 

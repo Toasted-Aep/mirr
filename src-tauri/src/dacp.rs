@@ -130,7 +130,9 @@ pub fn on_log_line(app: &AppHandle, line: &str) {
 pub fn on_engine_stop(app: &AppHandle) {
     *SESSION.lock().unwrap() = None;
     *RESOLVED.lock().unwrap() = None;
-    if let Some(old_ip) = CLIENT_IP.lock().unwrap().take() {
+    // Let go of the lock first: the list of devices asks for this address too.
+    let old_ip = CLIENT_IP.lock().unwrap().take();
+    if let Some(old_ip) = old_ip {
         crate::discovery::note_disconnected_client(&old_ip);
     }
     REFUSED.store(0, Ordering::SeqCst);

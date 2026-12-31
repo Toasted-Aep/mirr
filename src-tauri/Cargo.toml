@@ -1,6 +1,6 @@
 [package]
 name = "mirr"
-version = "1.0.0"
+version = "1.0.1"
 description = "Your iPhone's screen and music on your Windows PC"
 license = "MIT"
 repository = "https://github.com/Toasted-Aep/mirr"
@@ -49,21 +49,34 @@ windows = { version = "0.61", features = [
     "Win32_UI_WindowsAndMessaging",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_Graphics_Gdi",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_NetworkManagement_WindowsFirewall",
+    "Win32_Networking_NetworkListManager",
+    "Win32_Networking_WinSock",
     "Win32_Security",
+    "Win32_Storage_FileSystem",
     "Win32_System_JobObjects",
+    "Win32_System_LibraryLoader",
     "Win32_Media_Audio",
     "Win32_Media_Audio_Endpoints",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
     "Win32_System_Console",
+    "Win32_System_Environment",
+    "Win32_System_Ole",
+    "Win32_System_Pipes",
     "Win32_System_Registry",
     "Win32_System_Threading",
+    "Win32_System_Variant",
     "Win32_UI_Shell_PropertiesSystem",
 ] }
 
 # openairplay2 with the phone's remote control and its next songs added
 [patch.crates-io]
 openairplay2 = { path = "vendor/openairplay2" }
+# mdns-sd that survives cut-off packets: one from any device ended all announcing
+mdns-sd = { path = "vendor/mdns-sd" }
 
 [features]
 # default to the production build; engines are spawned as sidecars at runtime

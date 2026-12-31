@@ -9,7 +9,7 @@
 
 const STRIP = 40;                       // keep in sync with .strip in styles.css
 const WAIT_SIZE = [400, 300];
-const COVER = 320;
+const MUSIC_SIZE = [320, 551];
 const ZOOMS = [100, 125, 150, 200, 300];
 
 let mode = "wait";
@@ -17,6 +17,14 @@ let engine = { state: "starting", detail: "" };
 let peers = [];
 let dropped = null;                     // files waiting for the user to pick a device
 let wasHidden = false;                  // window sat in the tray before the phone connected
+
+/** Change a button's icon, with a small pop when it really is another one. */
+function swapIcon(id, href) {
+  const was = $(id).getAttribute("href");
+  if (was === href) return;
+  $(id).setAttribute("href", href);
+  if (was) animate($(id).parentElement, [{ transform: "scale(.6)", opacity: 0.2 }, {}], 260, { ease: EASE_POP });
+}
 
 /* ---------- window buttons ---------- */
 if (TAURI) {
@@ -29,6 +37,7 @@ if (TAURI) {
 let noteTimer = null;
 function note(text, { bad = false, action = "", run = null, keep = false } = {}) {
   clearTimeout(noteTimer);
+  const again = text.replace(/\d+/g, "") === $("stripNote").title.replace(/\d+/g, ""); // only a number changed
   [$("stripNote"), $("hint")].forEach((el) => {
     el.textContent = "";
     if (!text) return;
@@ -37,6 +46,7 @@ function note(text, { bad = false, action = "", run = null, keep = false } = {})
     if (bad) line.className = "bad";
     el.title = text;
     el.append(line);
+    if (!again) animate(line, [{ opacity: 0, transform: "translateY(7px)" }, {}], 320);
     if (action && run) {
       const b = document.createElement("button");
       b.type = "button";
@@ -57,16 +67,59 @@ function fitName() {
   $("name").style.fontSize = Math.max(26, Math.min(84, Math.floor(340 / (0.58 * name.length)))) + "px";
 }
 
+/* music comes in through Mirr itself, so it works without UxPlay */
+const hearsMusic = () => settings.receiverMode !== "airplay1";
+
 function showWaitHint() {
   const el = $("hint");
-  if (engine.state === "error") {
-    el.textContent = engine.detail || "The receiver didn't start.";
+  const news = $("stripNote").children.length > 1; // news with a button stays until it's answered
+  if (engine.state === "missing") {
+    el.textContent = `${hearsMusic() ? "For the screen too" : "First"}, install UxPlay, then press Try again. `;
+    const b = document.createElement("button");
+    b.type = "button";
+    b.textContent = "Copy the install command";
+    b.style.marginLeft = "0"; // it starts a line of its own
+    b.addEventListener("click", () => navigator.clipboard.writeText("winget install --id leapbtw.uxplay -e")
+      .then(() => note("Copied. Paste it into Terminal, then press Try again."), failed("Couldn't copy it")));
+    el.append(b);
+  } else if (engine.state === "asking") {
+    el.textContent = "Your phone finds UxPlay through Apple's Bonjour. Answer Yes to install it.";
+  } else if (engine.state === "error") {
+    const why = engine.detail || "The receiver didn't start.";
+    el.textContent = why + (hearsMusic() ? `${/[.!?]$/.test(why) ? "" : "."} Music still works.` : "");
+  } else if (news) {
+    return;
   } else if (engine.state === "ready" || engine.state === "running") {
-    el.textContent = "Drop a file here to send it.";
+    if (!walled) { el.textContent = "Drop a file here to send it."; return; }
+    const tick = `${walled.names} under ${walled.network}`;
+    el.textContent = `Windows Firewall keeps your phone out. Open its settings, press Change settings, and tick ${tick}. `;
+    const b = document.createElement("button");
+    b.type = "button";
+    b.textContent = "Open firewall settings";
+    b.style.marginLeft = "0";
+    b.addEventListener("click", () => call("open_firewall_settings").catch(failed("Couldn't open them")));
+    el.append(b);
   } else {
     el.textContent = "";
   }
 }
+
+/* Mirr can be ready while Windows turns every phone away */
+let walled = null, unasked = [];
+async function checkFirewall() {
+  if (mode !== "wait" || document.hidden) return;
+  const f = await call("firewall_state").catch(() => null);
+  if (!f) return;
+  /* no rule yet: Windows is asking the user right now, so give them a while */
+  const names = [...f.blocked, ...f.unasked.filter((n) => unasked.includes(n))];
+  unasked = f.unasked;
+  const next = names.length ? { names: names.join(" and "), network: f.network } : null;
+  if (JSON.stringify(next) === JSON.stringify(walled)) return;
+  walled = next;
+  if (!$("stripNote").textContent && !$("stripNote").children.length) showWaitHint(); // news goes first
+}
+setInterval(checkFirewall, 30000);
+window.addEventListener("focus", checkFirewall); // back from the firewall's settings
 
 let connectTimer = null;
 function showEngine(state, detail = "") {
@@ -80,20 +133,27 @@ function showEngine(state, detail = "") {
     ready: musicOnly ? "On your iPhone, tap AirPlay in a music app and pick" : "On your iPhone, open Screen Mirroring and pick",
     connecting: "Connecting to your phone",
     stopped: "Mirr isn't receiving",
-    error: "Mirr can't receive right now"
+    asking: "UxPlay has a question in another window",
+    missing: hearsMusic() ? "For music, tap AirPlay in a music app and pick" : "Mirr can't show your phone's screen yet",
+    error: "Mirr can't show your phone's screen right now"
   };
-  $("say").textContent = say[state === "running" ? "ready" : state] || "Getting ready";
-  document.body.classList.toggle("busy", !["ready", "running", "connecting"].includes(state));
-  $("retry").hidden = !(state === "stopped" || state === "error");
+  const words = say[state === "running" ? "ready" : state] || "Getting ready";
+  if ($("say").textContent !== words) animate($("say"), [{ opacity: 0, transform: "translateY(8px)" }, {}], 420);
+  $("say").textContent = words;
+  document.body.classList.toggle("linking", state === "connecting");
+  document.body.classList.toggle("busy", !["ready", "running", "connecting"].includes(state) && !(state === "missing" && hearsMusic()));
+  $("retry").hidden = !(["stopped", "error", "missing"].includes(state));
   $("retry").textContent = state === "stopped" ? "Start" : "Try again";
   fitName();
   showWaitHint();
 }
 const sessionOver = () => { if (engine.state === "connecting") showEngine("ready"); };
-$("retry").addEventListener("click", () => {
+/* the receiver says itself why it can't start; this is for when it doesn't */
+const startReceiver = () => {
   showEngine("starting");
-  call("start_airplay_receiver").catch((e) => showEngine("error", String(e)));
-});
+  return call("start_airplay_receiver").catch((e) => { if (engine.state === "starting") showEngine("error", String(e)); });
+};
+$("retry").addEventListener("click", startReceiver);
 
 /* ---------- modes ---------- */
 function setMode(next) {
@@ -101,7 +161,9 @@ function setMode(next) {
   if (mode === "mirror" && full) setFull(false);
   mode = next;
   document.body.dataset.mode = next;
-  openView("");
+  glassStrip(next === "music");
+  forgetJump();
+  openView("", false);
   openVolume(false);
   applyPin();
   shapeWindow();
@@ -111,8 +173,7 @@ function setMode(next) {
 function shapeWindow() {
   if (mode === "mirror") return fitVideo();
   asked = null;
-  openView("");                         // the song is measured with nothing open over it
-  const [w, h] = mode === "music" ? [COVER, STRIP + COVER + $("song").offsetHeight] : WAIT_SIZE;
+  const [w, h] = mode === "music" ? MUSIC_SIZE : WAIT_SIZE;
   return call("set_window_shape", { w, h, minW: mode === "music" ? 264 : 320, minH: 240 }).catch(() => {});
 }
 
@@ -260,20 +321,22 @@ $("pinBtn").addEventListener("click", () => {
   saveSettings({ alwaysOnTopMirror: !settings.alwaysOnTopMirror }).then(applyPin, failed("Couldn't save that"));
 });
 
-/* ---------- volume ---------- */
 let dacpAvailable = false;
+
+/* ---------- volume ----------
+   Mirr's own, on top of the PC's volume, which is wherever the phone's is. */
 let volTimer = null;
 function showVolume(v) {
   v = Math.max(0, Math.min(100, Math.round(Number(v) || 0)));
   $("vol").value = String(v);
-  $("volIcon").setAttribute("href", v === 0 ? "#i-mute" : "#i-vol");
+  swapIcon("volIcon", v === 0 ? "#i-mute" : "#i-vol");
   return v;
 }
 function sendVolume(v) {
   const pct = showVolume(v);
   clearTimeout(volTimer);
   volTimer = setTimeout(() => {
-    call(dacpAvailable ? "dacp_set_volume" : "audio_set_volume", { pct }).catch(() => {});
+    call("audio_set_volume", { pct }).catch(() => {});
   }, 40);
 }
 function openVolume(open) {
@@ -286,7 +349,7 @@ $("vol").addEventListener("input", (e) => sendVolume(e.target.value));
 /* ---------- music ---------- */
 let airplay2 = false;                   // the session came over AirPlay 2
 let remote = { available: false, commands: null }; // its way to control the phone's player
-const PLAY = 0, PAUSE = 1, NEXT = 4, PREVIOUS = 5, SEEK = 24; // that player's own numbers
+const PLAY = 0, PAUSE = 1, NEXT = 4, PREVIOUS = 5, SEEK = 24, PLAY_QUEUED = 131; // that player's own numbers
 const offers = (n) => remote.available && (!remote.commands || remote.commands.includes(n));
 const song = { at: null, len: null, since: 0, going: false };
 
@@ -327,6 +390,7 @@ function endMove() {
 }
 async function seekTo(to) {
   endMove();
+  heldLine = -1;
   if (song.at == null) return;
   if (!TAURI) return setProgress(to, song.len);
   clearTimeout(seek && seek.timer);
@@ -346,13 +410,16 @@ function seekOver(worked) {
   if (worked) return;
   Object.assign(song, was);
   seekRefused = true;
+  heldLine = -1;
   showKeys();
   showProgress();
+  followLyrics();
   songNote("Your phone didn't move the song");
 }
 let songNoteTimer = null;
 function songNote(text) {
   clearTimeout(songNoteTimer);
+  if (text) animate($("songNote"), [{ opacity: 0, transform: "translateY(6px)" }, {}], 320);
   $("songNote").textContent = text;
   if (text) songNoteTimer = setTimeout(() => songNote(""), 5000);
 }
@@ -398,7 +465,7 @@ function setPlaying(going) {
   showProgress();
 }
 function showPlaying() {
-  $("playIcon").setAttribute("href", song.going ? "#i-pause" : "#i-play");
+  swapIcon("playIcon", song.going ? "#i-pause" : "#i-play");
   $("playBtn").title = song.going ? "Pause" : "Play";
   $("playBtn").setAttribute("aria-label", $("playBtn").title);
 }
@@ -411,20 +478,39 @@ function showKeys() {
   $("prevBtn").disabled = !dacpAvailable && !offers(PREVIOUS);
   $("nextBtn").disabled = !dacpAvailable && !offers(NEXT);
   $("songBar").disabled = !settings.showTransportControls || !offers(SEEK) || seekRefused;
+  $("lyrics").classList.toggle("can", !$("songBar").disabled);
+  $("queue").classList.toggle("can", canJump());
 }
 let songKey;
+let wentBack = 0;                       // when the last song asked for was the previous one
+/** New words slide in from the side the song came from, and the old ones make way. */
+function setWords(el, text) {
+  if (el.textContent === text) return;
+  const side = Date.now() - wentBack < 4000 ? -1 : 1;
+  if (el.textContent && mode === "music") {
+    leaveGhost(el, [{}, { opacity: 0, transform: `translateX(${-18 * side}px)` }], 160);
+    animate(el, [{ opacity: 0, transform: `translateX(${26 * side}px)` }, {}], 420, { delay: 60 });
+  }
+  el.textContent = text;
+}
 function setMeta(m) {
   m = m || {};
-  $("songTitle").textContent = m.title || "Playing from your phone";
-  $("songArtist").textContent = m.artist || m.album || "";
+  setWords($("songTitle"), m.title || "Playing from your phone");
+  setWords($("songArtist"), m.artist || m.album || "");
   /* the phone repeats the same details, for one after it moves within a song */
   const key = JSON.stringify([m.title, m.artist, m.album]);
   if (key !== songKey) {
     songKey = key;
     songMeta = { title: m.title, artist: m.artist, album: m.album };
     wantLyrics(700);
+    heldLine = -1;
     /* the phone's new list comes a moment later */
-    if (upNext.length && upNext[0].title === m.title && upNext[0].artist === (m.artist || "")) setUpNext(upNext.slice(1));
+    const same = (s) => s && s.title === m.title && s.artist === (m.artist || "");
+    if (jump && same(jump.song)) {
+      const at = upNext.findIndex((s) => s.id === jump.song.id);
+      forgetJump();
+      if (at >= 0) setUpNext(upNext.slice(at + 1));
+    } else if (same(upNext[0])) setUpNext(upNext.slice(1));
     Object.assign(song, { at: null, len: null });
     clearTimeout(seek && seek.timer);
     seek = null;
@@ -435,76 +521,233 @@ function setMeta(m) {
     showProgress();
   }
 }
-function setCover(url) {
-  $("cover").style.backgroundImage = url ? `url("${url}")` : "";
+/* ---------- the glass over the cover: light or dark, after what lies behind it ---------- */
+const GLASS = {                         // each piece and its place in the window: x, y, w, h from 0 to 1
+  tools: [0.02, 0.01, 0.23, 0.07], stripNote: [0.27, 0.01, 0.33, 0.07], wins: [0.62, 0.01, 0.36, 0.07], song: [0.02, 0.7, 0.96, 0.29]
+};
+/** The strip's buttons lie on glass only while the cover is behind them. */
+function glassStrip(onCover) {
+  ["tools", "stripNote", "wins"].forEach((id) => $(id).classList.toggle("lg", onCover));
+  if (onCover && window.LiquidGlass) window.LiquidGlass.init();
+}
+function setTone(id, tone) {
+  $(id).dataset.tone = $(id).dataset.lgTone = tone;
+}
+async function matchGlass(url) {
+  const tones = {};
+  try {
+    if (url) {
+      const img = new Image();
+      img.src = url;
+      await img.decode();
+      const [w, h] = MUSIC_SIZE.map((n) => Math.round(n / 5));
+      const k = Math.max(w / img.naturalWidth, h / img.naturalHeight); // cut like the cover itself
+      const pen = Object.assign(document.createElement("canvas"), { width: w, height: h }).getContext("2d", { willReadFrequently: true });
+      pen.drawImage(img, (w - img.naturalWidth * k) / 2, (h - img.naturalHeight * k) / 2, img.naturalWidth * k, img.naturalHeight * k);
+      Object.entries(GLASS).forEach(([id, [x, y, bw, bh]]) => {
+        tones[id] = toneOf(pen.getImageData(Math.round(x * w), Math.round(y * h), Math.round(bw * w), Math.round(bh * h)).data);
+      });
+    }
+  } catch (_) {}                        // a picture that can't be read gets dark glass
+  if (url === coverUrl) Object.keys(GLASS).forEach((id) => setTone(id, tones[id] || "dark"));
 }
 
-/* ---------- the songs to come: one line, and a list it opens ---------- */
-let upNext = [];                        // [{ title, artist, cover }], soonest first
+let coverUrl = "";
+function setCover(url) {
+  url = url || "";
+  if (url === coverUrl) return;
+  coverUrl = url;
+  /* the old cover lies over the new one and fades, so there is never a gap */
+  if (mode === "music") {
+    leaveGhost($("cover"), [{}, { opacity: 0 }], 420);
+    animate($("cover"), [{ scale: 1.06 }, { scale: 1 }], 600);
+  }
+  $("cover").style.backgroundImage = url ? `url("${url}")` : "";
+  matchGlass(url);
+}
+
+/* ---------- the songs to come: a button, and the list it opens ---------- */
+let upNext = [];                        // [{ id, title, artist, cover }], soonest first
 const badCovers = new Set();            // pictures that didn't load
 function setUpNext(songs) {
   const moved = JSON.stringify((songs[0] || {}).title) !== JSON.stringify((upNext[0] || {}).title);
   upNext = songs;
   const none = !songs.length;
-  if (none) { if (view === "queue") openView(""); }
-  else {
-    $("afterTitle").textContent = songs[0].title;
-    $("afterArtist").textContent = songs[0].artist;
-    $("after").title = [songs[0].title, songs[0].artist].filter(Boolean).join(", ");
+  if (none && view === "queue") openView("");
+  $("queueBtn").title = none ? "Next songs" : "Next: " + [songs[0].title, songs[0].artist].filter(Boolean).join(", ");
+  if (none !== $("queueBtn").hidden) {
+    $("queueBtn").hidden = none;
+    if (!none) animate($("queueBtn"), [{ opacity: 0, transform: "translateY(10px)" }, {}], 420);
   }
-  if (none !== $("after").hidden) {
-    $("music").classList.remove("open");  // measured with nothing open over it
-    const before = $("song").offsetHeight;
-    $("after").hidden = none;
-    growWindow($("song").offsetHeight - before);
-    $("music").classList.toggle("open", !!view);
-    followLyrics(true);
+  drawList(moved);
+}
+let rows = [];                          // the rows on screen: [{ key, looks, song, el }]
+const hasCover = (s) => s.cover && !badCovers.has(s.cover);
+/** Draw the list. Rows that stay glide to their new place; `fresh` is for a
+    list that moved on, which is shown from its start. */
+function drawList(fresh) {
+  const box = $("queue");
+  const was = new Map(rows.map((r) => [r.key, { ...r, top: r.el.getBoundingClientRect().top }]));
+  rows = box.hidden ? [] : upNext.map((s, i) => {
+    const key = s.id || JSON.stringify([s.title, s.artist, i]);
+    const looks = JSON.stringify([s.title, s.artist, hasCover(s) ? s.cover : ""]);
+    const old = was.get(key);
+    return { key, looks, song: s, el: old && old.looks === looks ? old.el : drawRow(s) };
+  });
+  if (box.hidden) return;
+  const kept = new Set(rows.map((r) => r.key));
+  /* the songs that are over go up and away; they lie outside the list meanwhile */
+  if (fresh) [...was.values()].filter((r) => !kept.has(r.key)).slice(0, 7)
+    .forEach((r) => leaveGhost(r.el, [{}, { opacity: 0, transform: "translateY(-16px)" }], 180));
+  const ghosts = was.size ? [...box.children].filter((el) => el.classList.contains("ghost")) : [];
+  box.classList.toggle("art", upNext.some(hasCover));
+  box.replaceChildren(...rows.map((r) => r.el), ...ghosts);
+  if (fresh) box.scrollTop = 0;
+  markJump();
+  if (!was.size) return;
+  const end = box.getBoundingClientRect().bottom;
+  rows.forEach((r, i) => {
+    const top = r.el.getBoundingClientRect().top;
+    const old = was.get(r.key);
+    if (top > end) return;
+    if (!old) animate(r.el, [{ opacity: 0, transform: "translateY(18px)" }, {}], 420);
+    else if (Math.abs(old.top - top) > 1) animate(r.el, [{ transform: `translateY(${old.top - top}px)` }, {}], 480, { delay: Math.min(i, 8) * 18 });
+  });
+}
+function drawRow(s) {
+  const row = document.createElement("li");
+  const pick = document.createElement("button");
+  pick.type = "button";
+  pick.tabIndex = -1;                   // the arrow keys go through the list
+  if (hasCover(s)) {
+    const img = new Image();
+    img.alt = "";
+    img.referrerPolicy = "no-referrer";
+    img.onload = () => animate(img, [{ opacity: 0 }, {}], 300);
+    img.onerror = () => { badCovers.add(s.cover); drawList(); };
+    img.src = s.cover;
+    pick.append(img);
   }
-  drawList();
-  if (moved) $("queue").scrollTop = 0;
+  [["b", s.title], ["span", s.artist]].forEach(([tag, text]) => {
+    const el = document.createElement(tag);
+    el.textContent = text;
+    pick.append(el);
+  });
+  row.append(pick);
+  return row;
 }
-/** Make room for the line, and give it back, whatever size the window has now. */
-function growWindow(by) {
-  if (mode !== "music" || !by || innerWidth >= screen.availWidth - 2) return;
-  call("set_window_shape", { w: innerWidth, h: innerHeight + by, minW: 264, minH: 240 }).catch(() => {});
+
+/* ---------- going straight to a song of the list ---------- */
+let jump = null;                        // { song }: the one that was picked, until it plays
+let lists = 0;                          // how many lists the phone has sent
+let skipping = Promise.resolve();       // skips under way, one batch at a time
+let wontJump = false;                   // this phone took the direct request and stayed put
+const canJump = () => !!settings.showTransportControls && (offers(PLAY_QUEUED) || offers(NEXT));
+function markJump() {
+  $("queue").classList.toggle("jumping", !!jump);
+  rows.forEach((r) => r.el.classList.toggle("going", !!jump && r.song.id === jump.song.id));
 }
-function drawList() {
-  if ($("queue").hidden) return;
-  const shown = (s) => s.cover && !badCovers.has(s.cover);
-  $("queue").classList.toggle("art", upNext.some(shown));
-  $("queue").replaceChildren(...upNext.map((s) => {
-    const row = document.createElement("li");
-    if (shown(s)) {
-      const img = new Image();
-      img.alt = "";
-      img.referrerPolicy = "no-referrer";
-      img.onerror = () => { badCovers.add(s.cover); drawList(); };
-      img.src = s.cover;
-      row.append(img);
-    }
-    [["b", s.title], ["span", s.artist]].forEach(([tag, text]) => {
-      const el = document.createElement(tag);
-      el.textContent = text;
-      row.append(el);
-    });
-    return row;
-  }));
+function forgetJump() {
+  if (!jump) return;
+  jump = null;
+  markJump();
 }
-/** What stands in the cover's place: "" the cover, "queue" the list, "lyrics". */
+async function until(test, ms) {
+  for (const end = Date.now() + ms; !test() && Date.now() < end;) await new Promise((r) => setTimeout(r, 40));
+  return test();
+}
+/** Play a song of the list. The phone is asked for that very song; one that
+    can't do that is asked to skip as often as it takes, and the count is made
+    anew from its own list, so that a list that changes meanwhile does no harm.
+    A second pick takes the place of the first. */
+async function playFromList(s) {
+  if (!canJump() || (jump && jump.song.id === s.id)) return;
+  const mine = jump = { song: s };
+  const over = () => jump !== mine;     // it plays, or another was picked
+  markJump();
+  if (!TAURI) return setTimeout(() => { if (!over()) { setMeta({ title: s.title, artist: s.artist }); setProgress(0, 221); } }, 250);
+  const took = (code) => code >= 200 && code < 300;
+  if (offers(PLAY_QUEUED) && !wontJump) {
+    const code = await call("airplay2_play_queued", { id: s.id }).catch(() => 0);
+    if (over() || (took(code) && await until(over, 3000))) return;
+    wontJump = true;
+  }
+  for (let round = 0; round < 3 && offers(NEXT); round++) {
+    await skipping;
+    if (over()) return;
+    const count = upNext.findIndex((x) => x.id === s.id) + 1;
+    if (!count) break;
+    const heard = lists;
+    skipping = call("airplay2_skip", { count: Math.min(count, 30) }).catch(() => 0);
+    if (!took(await skipping)) break;
+    /* its list follows a moment after the last skip */
+    await until(() => over() || lists !== heard, 2500);
+    if (await until(over, 1500)) return;
+  }
+  if (over()) return;
+  forgetJump();
+  songNote("Your phone didn't go to that song");
+}
+
+/** Up and down go through a list, Enter or Space picks, and so does a click. */
+function pickable(box, items, start, pick) {
+  box.addEventListener("keydown", (e) => {
+    const all = items();
+    const at = all.indexOf(document.activeElement);
+    const by = { ArrowDown: 1, ArrowUp: -1 }[e.key];
+    if (by && all.length) all[at < 0 ? Math.max(0, start()) : Math.max(0, Math.min(all.length - 1, at + by))].focus();
+    else if (at >= 0 && (e.key === "Enter" || e.key === " ")) pick(at);
+    else return;
+    e.preventDefault();
+    e.stopPropagation();
+  });
+  box.addEventListener("click", (e) => {
+    const at = items().findIndex((el) => el.contains(e.target));
+    if (at < 0) return;
+    if (e.detail) document.activeElement.blur(); // so Space still means pause
+    pick(at);
+  });
+}
+pickable($("queue"), () => rows.map((r) => r.el.firstElementChild), () => 0, (i) => playFromList(rows[i].song));
+pickable($("lyrics"), () => (shownLyrics ? shownLyrics.rows.map((r) => r.el) : []), () => shownLyrics.now, (i) => jumpToLine(i));
+
+/** What the glass holds above the controls: "" nothing, "queue" the list, "lyrics". */
 let view = "";
-function openView(next) {
+function openView(next, smooth = true) {
   if (view === next) return;
+  smooth = smooth && mode === "music" && !!$("song").animate && !calm();
+  const parts = [$("song"), $("songTitle"), $("songArtist")];
+  const from = smooth ? parts.map((el) => el.getBoundingClientRect()) : [];
+  const gone = smooth && view && leaveGhost($(view), [{}, { opacity: 0, transform: `translateY(${next ? -12 : 32}px)` }], 200);
   view = next;
   $("queue").hidden = view !== "queue";
   $("lyrics").hidden = view !== "lyrics";
   $("music").classList.toggle("open", !!view);
-  $("after").setAttribute("aria-expanded", String(view === "queue"));
+  $("queueBtn").setAttribute("aria-expanded", String(view === "queue"));
   $("lyricsBtn").setAttribute("aria-expanded", String(view === "lyrics"));
   drawList();
   if (view === "queue") $("queue").scrollTop = 0;
   if (view === "lyrics") wantLyrics(0);
+  if (!smooth) return;
+  /* the glass grows up from the controls, which stay where they are, and the names
+     travel with its top edge. Only its painted layers move: the glass itself has its
+     final size at once, because its bending is worked out for one size. */
+  const [glass, ...names] = parts.map((el) => el.getBoundingClientRect());
+  const by = from[0].top - glass.top;
+  if (gone) gone.style.top = parseFloat(gone.style.top) + by + "px";
+  if (Math.abs(by) > 1) {
+    ["::before", "::after"].forEach((layer) => animate($("song"), [{ top: by + "px" }, { top: "0px" }], 520, { pseudoElement: layer }));
+    names.forEach((to, i) => animate(parts[i + 1], [{ transform: `translate(${from[i + 1].left - to.left}px, ${from[i + 1].top - to.top}px)` }, {}], 520));
+  }
+  if (view === "queue") cascade(rows.map((r) => r.el));
 }
-$("after").addEventListener("click", () => openView(view === "queue" ? "" : "queue"));
+/** Bring in what is in sight, one line shortly after the other. */
+function cascade(els) {
+  const box = $(view).getBoundingClientRect();
+  els.filter((el) => { const r = el.getBoundingClientRect(); return r.bottom > box.top && r.top < box.bottom; })
+    .forEach((el, i) => animate(el, [{ opacity: 0, transform: "translateY(34px)" }, {}], 520, { delay: 50 + Math.min(i, 9) * 32 }));
+}
+$("queueBtn").addEventListener("click", () => openView(view === "queue" ? "" : "queue"));
 $("lyricsBtn").addEventListener("click", () => openView(view === "lyrics" ? "" : "lyrics"));
 
 /* ---------- lyrics: looked up in LRCLIB, only while they are shown ----------
@@ -543,7 +786,7 @@ const firstArtist = (a) => a.split(/\s*(?:,|;|&| feat\. | ft\. )\s*/i)[0] || a;
 async function askLrclib(path, params, signal) {
   const query = new URLSearchParams(Object.entries(params).filter(([, v]) => v));
   const answer = await fetch(LRCLIB + path + "?" + query, {
-    signal, headers: { "Lrclib-Client": "Mirr 1.0.0" }, credentials: "omit", referrerPolicy: "no-referrer", cache: "no-store"
+    signal, headers: { "Lrclib-Client": "Mirr 1.0.1" }, credentials: "omit", referrerPolicy: "no-referrer", cache: "no-store"
   });
   if (answer.status === 404) return null;
   if (!answer.ok) throw new Error("LRCLIB answered " + answer.status);
@@ -568,6 +811,7 @@ function sayLyrics(text, again) {
   const p = document.createElement("div");
   p.className = "say";
   p.textContent = text + " ";
+  animate(p, [{ opacity: 0, transform: "translateY(10px)" }, {}], 360, { delay: 80 });
   if (again) {
     const b = document.createElement("button");
     b.type = "button";
@@ -576,6 +820,7 @@ function sayLyrics(text, again) {
     p.append(b);
   }
   shownLyrics = null;
+  heldLine = -1;
   $("lyrics").replaceChildren(p);
 }
 /** Show this song's lyrics, after `wait` ms so that skipping past songs asks nothing. */
@@ -616,6 +861,7 @@ function drawLyrics(found) {
   const line = (tag, text) => { const el = document.createElement(tag); el.textContent = text; box.append(el); return el; };
   if (found.lines) {
     const rows = found.lines.map((l) => ({ at: l.at, el: line("p", l.words || "\u2022 \u2022 \u2022") }));
+    rows.forEach(({ el }) => { el.tabIndex = -1; el.setAttribute("role", "button"); });
     shownLyrics = { rows, now: -1 };
   } else {
     box.className = "plain";
@@ -627,26 +873,54 @@ function drawLyrics(found) {
   $("lyrics").replaceChildren(box);
   $("lyrics").scrollTop = 0;
   followLyrics(true);
+  cascade(box.children ? [...box.children] : []);
 }
 
 /* AirPlay 2 counts a second that Mirr still has in store, not yet heard (see
    MAX_BUFFER_SAMPLES in sink.rs). Lines light up a touch early, as one reads. */
 const heardAt = () => position() - (airplay2 ? 1 : 0) + 0.2;
 let readingUntil = 0;                   // the user scrolled, so leave the page where it is
+let heldLine = -1;                      // the line that was picked, lit until its words are heard
+let heldUntil = 0;
+/** Move the song to a line: its first word is what is heard next. */
+function jumpToLine(i) {
+  if ($("songBar").disabled || !shownLyrics || song.at == null) return;
+  seekTo(Math.max(0, shownLyrics.rows[i].at - 0.15));
+  heldLine = i;
+  heldUntil = Date.now() + 4000;
+  readingUntil = 0;
+  followLyrics();
+}
 function followLyrics(jump) {
   if (!shownLyrics || view !== "lyrics" || song.at == null) return;
   const { rows } = shownLyrics;
   const at = moving ? Number($("songBar").value) : heardAt();
   let now = -1;
   while (now + 1 < rows.length && rows[now + 1].at <= at) now++;
+  if (heldLine > now && Date.now() < heldUntil) now = heldLine;
+  else heldLine = -1;
   if (now === shownLyrics.now && !jump) return;
   if (rows[shownLyrics.now]) rows[shownLyrics.now].el.classList.remove("now");
   if (rows[now]) rows[now].el.classList.add("now");
   shownLyrics.now = now;
   if (Date.now() < readingUntil && !jump) return;
-  const el = rows[Math.max(0, now)].el;
-  const calm = jump || matchMedia("(prefers-reduced-motion: reduce)").matches;
-  $("lyrics").scrollTo({ top: el.offsetTop - $("lyrics").offsetTop - $("lyrics").clientHeight * 0.22, behavior: calm ? "instant" : "smooth" });
+  const box = $("lyrics");
+  const was = box.scrollTop;
+  box.scrollTop = rows[Math.max(0, now)].el.offsetTop - box.clientHeight * 0.22;
+  if (!jump) glide(rows, now, box.scrollTop - was, box);
+}
+/** The page is in its new place already; its lines catch up, the lower ones a
+    little later. A move that begins before the last one ended adds to it. */
+function glide(rows, now, by, box) {
+  if (Math.abs(by) < 1) return;
+  const [top, tall] = [box.scrollTop, box.clientHeight];
+  by = Math.max(-tall, Math.min(tall, by));
+  rows.forEach(({ el }, i) => {
+    const y = el.offsetTop;
+    if (y > top + tall + Math.max(0, -by) || y + el.offsetHeight < top - Math.max(0, by)) return;
+    animate(el, [{ transform: `translateY(${by}px)` }, { transform: "translateY(0)" }], 640,
+      { delay: Math.max(0, Math.min(7, i - now)) * 24, composite: "add" });
+  });
 }
 setInterval(() => { if (view === "lyrics" && !document.hidden) followLyrics(); }, 100);
 ["wheel", "touchmove", "pointerdown", "keydown"].forEach((k) => $("lyrics").addEventListener(k, () => { readingUntil = Date.now() + 4000; }, { passive: true }));
@@ -654,6 +928,12 @@ document.addEventListener("visibilitychange", () => followLyrics(true));
 
 async function transport(cmd) {
   if (mode !== "music") return;
+  if (cmd !== "playpause") {
+    const back = cmd === "previtem";
+    if (back) wentBack = Date.now(); else wentBack = 0;
+    forgetJump();
+    animate($(back ? "prevBtn" : "nextBtn").firstElementChild, [{}, { transform: `translateX(${back ? -5 : 5}px)`, offset: 0.3 }, {}], 420);
+  }
   if (dacpAvailable) {
     const direct = { playpause: "dacp_play_pause", nextitem: "dacp_next", previtem: "dacp_prev" }[cmd];
     try {
@@ -772,8 +1052,7 @@ async function stopMirroring() {
   /* restarting the receiver is the only way to drop an iPhone from this side */
   await call("stop_airplay_receiver").catch(() => {});
   endMirror();
-  showEngine("starting");
-  call("start_airplay_receiver").catch((e) => showEngine("error", String(e)));
+  startReceiver();
 }
 
 /* ---------- the menu ---------- */
@@ -810,7 +1089,17 @@ async function menuItems() {
   return items;
 }
 
+let pressedAt = 0;                       // when the "..." button was last pressed
+let menuClosedAt = -1000;
+$("moreBtn").addEventListener("pointerdown", () => { pressedAt = Date.now(); });
+function menuClosed() {
+  menuClosedAt = Date.now();
+  $("moreBtn").setAttribute("aria-expanded", "false");
+}
 function popup(items, at) {
+  /* the click that closed the menu may have been the one on its own button */
+  if (Math.abs(pressedAt - menuClosedAt) < 300) return;
+  $("moreBtn").setAttribute("aria-expanded", "true");
   if (TAURI) return call("popup_menu", { items, x: at.x, y: at.y }).catch(failed("Couldn't open the menu"));
   demoPopup(items);
 }
@@ -834,7 +1123,7 @@ function picked(id) {
 }
 $("moreBtn").addEventListener("click", async () => {
   const r = $("moreBtn").getBoundingClientRect();
-  popup(await menuItems(), { x: r.left, y: r.bottom });
+  popup(await menuItems(), { x: r.left, y: r.bottom + (mode === "music" ? 4 : 0) });
 });
 
 /* ---------- keys ---------- */
@@ -856,13 +1145,17 @@ window.addEventListener("keydown", (e) => {
 async function connect() {
   await Promise.all([
     on("menu://pick", picked),
+    on("menu://closed", menuClosed),
     on("settings://changed", (s) => {
       settings = { ...settings, ...(s || {}) };
       applyPin(); showKeys(); showEngine(engine.state, engine.detail);
     }),
+    on("airplay://renamed", (p) => {
+      if (p) note(`Another device here is already called ${p.was}. Your phone now shows this PC as ${p.name}.`, { action: "OK", run() {}, keep: true });
+    }),
     on("airplay://status", (p) => {
       if (!p || !p.state) return;
-      if (p.state === "stopped" || p.state === "error") {
+      if (["stopped", "error", "missing"].includes(p.state)) {
         /* the receiver going away ends whatever it was showing */
         if (!android) endMirror();
         if (!airplay2) { playing = false; settle(); }
@@ -883,12 +1176,20 @@ async function connect() {
     on("nowplaying://art", (p) => setCover(p && p.dataUrl)),
     on("nowplaying://progress", (p) => setProgress(Number(p.position) || 0, Number(p.duration) || 0)),
     on("nowplaying://paused", (p) => setPlaying(!(p && p.paused))),
-    on("airplay2://session", (p) => { airplay2 = !!(p && p.active); showKeys(); }),
+    on("airplay2://session", (p) => { airplay2 = !!(p && p.active); wontJump = false; forgetJump(); showKeys(); }),
     on("airplay2://remote", (p) => { remote = p || { available: false, commands: null }; showKeys(); }),
     on("airplay2://flushed", songFlushed),
-    on("airplay2://upnext", (p) => setUpNext(p || [])),
+    on("airplay2://upnext", (p) => {
+      lists++;
+      setUpNext(p || []);
+      if (jump && !upNext.some((s) => s.id === jump.song.id)) forgetJump(); // it came up, or left the list
+    }),
     on("airplay2://status", (p) => { if (p && p.state === "error") note("Music receiver: " + (p.detail || "failed to start"), { bad: true }); }),
     on("dacp://state", (p) => { dacpAvailable = !!(p && p.available); showKeys(); }),
+    on("audio://pc-volume", (p) => {
+      if (!p || typeof p.volume !== "number" || $("stripNote").children.length > 1) return; // news with a button stays
+      note(`PC volume ${Math.round(p.volume)}%`);
+    }),
     on("audio://volume-changed", (p) => { if (p && typeof p.volume === "number") showVolume(p.volume); }),
     on("dlna://volume", (p) => { if (p) sendVolume(p.volume); }),
     on("audio://device-switched", (p) => { if (p && p.device && mode !== "wait") note("Sound: " + p.device.name); }),
@@ -915,11 +1216,13 @@ async function connect() {
   applyPin();
   showKeys();
   const ask = (cmd) => call(cmd).catch(() => null);
+  const before = engine;
   const [state, live, np, dacp, found, vol, phone, songs] = await Promise.all(
     ["receiver_state", "mirror_active", "nowplaying_state", "dacp_state", "list_localsend_peers", "audio_get_volume", "airplay2_remote_state", "airplay2_up_next"].map(ask));
   if (phone && phone.available) { remote = phone; airplay2 = true; }
   setUpNext(songs || []);
-  showEngine((state && state.state) || "starting", state && state.detail);
+  /* unless the receiver has said something newer while the answers came in */
+  if (engine === before) showEngine((state && state.state) || "starting", state && state.detail);
   if (typeof vol === "number") showVolume(vol);
   peers = found || peers;
   dacpAvailable = !!(dacp && dacp.available);
@@ -931,6 +1234,8 @@ async function connect() {
   }
   showKeys();
   if (live) startMirror(null); else settle();
+  checkFirewall();
+  call("prepare_menu").catch(() => {});
 }
 
 /* made up, for the demo */
@@ -978,7 +1283,7 @@ function demoMode(m) {
     ["Paper lanterns", "Nil Arda"], ["Slow train north", "The Harbour Lights"], ["Kırık pusula", "Deniz Kaya"],
     ["Seven windows", "Mara Vell"], ["After the rain", "Karanfil"], ["Glass houses", "Otto Lind"],
     ["Yarın yine", "Selin Tuna"], ["Low tide", "The Harbour Lights"], ["Night bus", "Mara Vell"]
-  ].map(([title, artist]) => ({ title, artist, cover: null })));
+  ].map(([title, artist]) => ({ id: title, title, artist, cover: null })));
   showKeys();
   settle();
 }

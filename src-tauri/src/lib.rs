@@ -3,15 +3,20 @@
 
 pub mod aircast;
 pub mod airplay2;
+pub mod announce;
 pub mod audio;
 pub mod dacp;
 pub mod discovery;
 #[cfg(windows)]
 pub mod embed;
 pub mod engines;
+pub mod firewall;
 pub mod localsend;
+pub mod names;
+pub mod network;
 pub mod nowplaying;
 pub mod shell;
+pub mod uxplay;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use tauri::menu::{Menu, MenuItem};
@@ -84,6 +89,17 @@ fn network_diagnostics(app: tauri::AppHandle) -> serde_json::Value {
     engines::diagnostics(&app)
 }
 
+/// What the Windows firewall does with the programs that phones connect to.
+#[tauri::command(async)]
+fn firewall_state(app: tauri::AppHandle) -> serde_json::Value {
+    firewall::state(engines::programs_phones_reach(&app))
+}
+
+#[tauri::command]
+fn open_firewall_settings() -> Result<(), String> {
+    firewall::open_settings().map_err(|e| e.to_string())
+}
+
 #[tauri::command]
 fn get_settings() -> engines::EngineConfig {
     engines::get_config()
@@ -112,20 +128,16 @@ fn get_spatial_audio_capabilities(device_id: Option<String>) -> audio::SpatialCa
         audio::get_spatial_capabilities(Some(id.as_str()))
     } else {
         let cfg = engines::get_config();
-        let (_dev, spatial) = audio::get_effective_audio_device(&cfg.audio_output_device, cfg.prefer_dolby_atmos);
+        let (_dev, spatial) = audio::get_effective_audio_device(&cfg.audio_output_device);
         spatial
     }
 }
 
 #[tauri::command]
-fn get_effective_audio_device(
-    device_id: Option<String>,
-    prefer_dolby_atmos: Option<bool>,
-) -> EffectiveAudioDeviceResponse {
+fn get_effective_audio_device(device_id: Option<String>) -> EffectiveAudioDeviceResponse {
     let cfg = engines::get_config();
     let configured = device_id.unwrap_or(cfg.audio_output_device);
-    let prefer = prefer_dolby_atmos.unwrap_or(cfg.prefer_dolby_atmos);
-    let (dev, spatial) = audio::get_effective_audio_device(&configured, prefer);
+    let (dev, spatial) = audio::get_effective_audio_device(&configured);
     EffectiveAudioDeviceResponse {
         device: dev,
         spatial,
@@ -180,12 +192,8 @@ fn update_settings(
     if should_restart {
         if saved.receiver_mode != "airplay2" {
             engines::stop_airplay_receiver(&app);
-            if let Err(e) = engines::start_airplay_receiver(&app) {
-                let _ = app.emit(
-                    "airplay://status",
-                    serde_json::json!({ "state": "error", "detail": e.to_string() }),
-                );
-            }
+            // it tells the window itself when it can't start
+            let _ = engines::start_airplay_receiver(&app);
         } else {
             engines::stop_airplay_receiver(&app);
         }
@@ -266,13 +274,8 @@ fn audio_set_volume(pct: f32) -> Result<(), String> {
 
 #[tauri::command]
 async fn dacp_set_volume(pct: f32) -> Result<u16, String> {
-    // 1. Adjust Mirr's per-app audio volume (never touches Windows system master volume)
-    let dev_id = audio::effective_audio_device_id();
-    if let Err(e) = audio::set_volume(pct, dev_id.as_deref()) {
-        eprintln!("[dacp] dacp_set_volume: failed to set Mirr app volume: {e}");
-    }
-
-    // 2. Also send DACP volume command to the connected Apple device if DACP is active
+    // The phone reports its new volume back, and the PC takes that over
+    // (audio::apply_iphone_volume_db), so nothing is turned down here.
     match dacp::set_volume(pct).await {
         Ok(code) => Ok(code),
         Err(e) => {
@@ -324,7 +327,22 @@ fn airplay2_remote_state() -> serde_json::Value {
     airplay2::remote_state()
 }
 
-/// The songs after the current one: [{ title, artist, cover }], soonest first.
+/// Go straight to a song of the phone's queue, by the id it was listed with.
+#[tauri::command]
+async fn airplay2_play_queued(id: String) -> Result<u16, String> {
+    airplay2::play_queued(&id).await
+}
+
+/// Skip several songs at once, for a phone that can't be sent straight to one.
+#[tauri::command]
+async fn airplay2_skip(count: u8) -> Result<u16, String> {
+    if !(1..=30).contains(&count) {
+        return Err("invalid count".into());
+    }
+    airplay2::skip(count).await
+}
+
+/// The songs after the current one: [{ id, title, artist, cover }], soonest first.
 #[tauri::command]
 fn airplay2_up_next() -> serde_json::Value {
     airplay2::up_next()
@@ -497,27 +515,29 @@ pub fn run() {
             // Auto-start engines based on configured receiver_mode
             let handle = app.handle().clone();
             std::thread::spawn(move || {
-                let cfg = engines::get_config();
-                if cfg.receiver_mode != "airplay2" {
-                    if let Err(e) = engines::start_airplay_receiver(&handle) {
-                        let _ = handle.emit(
-                            "airplay://status",
-                            serde_json::json!({ "state": "error", "detail": e.to_string() }),
-                        );
-                    }
+                // Another PC may be called the same. Better to know before the
+                // phones hear the name for the first time.
+                discovery::wait_for_names(&engines::get_config().broadcast_name);
+                names::avoid_clash(&handle);
+                if !offline {
+                    network::watch(handle.clone());
                 }
-            });
-            // Auto-start the embedded AirPlay 2 receiver ("Mirr Audio" on port 7000)
-            let handle_a2 = app.handle().clone();
-            std::thread::spawn(move || {
-                let cfg = engines::get_config();
-                if cfg.receiver_mode != "airplay1" && !offline {
-                    if let Err(e) = engines::start_airplay2_receiver(&handle_a2) {
-                        let _ = handle_a2.emit(
-                            "airplay2://status",
-                            serde_json::json!({ "state": "error", "detail": e.to_string() }),
-                        );
-                    }
+                let mode = engines::get_config().receiver_mode;
+                // The embedded AirPlay 2 receiver ("Mirr Audio" on port 7000)
+                if mode != "airplay1" && !offline {
+                    let handle = handle.clone();
+                    std::thread::spawn(move || {
+                        if let Err(e) = engines::start_airplay2_receiver(&handle) {
+                            let _ = handle.emit(
+                                "airplay2://status",
+                                serde_json::json!({ "state": "error", "detail": e.to_string() }),
+                            );
+                        }
+                    });
+                }
+                if mode != "airplay2" {
+                    // it tells the window itself when it can't start
+                    let _ = engines::start_airplay_receiver(&handle);
                 }
             });
             // System tray icon so closing to tray keeps Mirr accessible and running quietly
@@ -565,14 +585,27 @@ pub fn run() {
 
             Ok(())
         })
-        .on_menu_event(|app, event| {
-            if let Some(id) = event.id().as_ref().strip_prefix(shell::MENU_PREFIX) {
-                let _ = app.emit_to("main", "menu://pick", id);
-            }
-        })
         .on_window_event(|window, event| {
             // The settings window closes like any other; only the main window
             // carries the engines and the close-button choice.
+            if window.label() == "menu" {
+                match event {
+                    tauri::WindowEvent::Focused(false) => {
+                        // the focus may only be on its way into the menu's page
+                        let app = window.app_handle().clone();
+                        std::thread::spawn(move || {
+                            std::thread::sleep(std::time::Duration::from_millis(40));
+                            shell::menu_left(&app);
+                        });
+                    }
+                    tauri::WindowEvent::CloseRequested { api, .. } => {
+                        api.prevent_close();
+                        let _ = shell::close_menu(window.app_handle());
+                    }
+                    _ => {}
+                }
+                return;
+            }
             if window.label() != "main" {
                 return;
             }
@@ -615,6 +648,8 @@ pub fn run() {
             stop_airplay_receiver,
             receiver_state,
             network_diagnostics,
+            firewall_state,
+            open_firewall_settings,
             get_settings,
             update_settings,
             set_always_on_top,
@@ -624,7 +659,13 @@ pub fn run() {
             shell::hide_window,
             shell::set_fullscreen,
             shell::fullscreen_probe,
+            shell::prepare_menu,
             shell::popup_menu,
+            shell::menu_request,
+            shell::place_menu,
+            shell::show_menu,
+            shell::menu_pick,
+            shell::hide_menu,
             shell::open_settings,
             shell::accent_color,
             reveal_in_explorer,
@@ -655,6 +696,8 @@ pub fn run() {
             airplay2_seek,
             airplay2_remote_state,
             airplay2_up_next,
+            airplay2_play_queued,
+            airplay2_skip,
             set_video_rect,
             set_video_visible,
             mirror_active,

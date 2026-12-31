@@ -24,46 +24,20 @@ pub fn dial_uuid() -> &'static str {
     &*DIAL_UUID
 }
 
-/// Discovers best physical LAN IP, prioritizing 192.168.* and 10.* over WSL/Hyper-V virtual interfaces.
+/// This PC's address on the home's network, for where only one will do.
 pub fn best_lan_ip() -> String {
-    if let Ok(interfaces) = local_ip_address::list_afinet_netifas() {
-        // Priority 1: 192.168.x.x
-        for (name, ip) in &interfaces {
-            if let std::net::IpAddr::V4(ipv4) = ip {
-                if !ipv4.is_loopback() && ipv4.octets()[0] == 192 && ipv4.octets()[1] == 168 {
-                    let n = name.to_lowercase();
-                    if !n.contains("wsl") && !n.contains("virtual") && !n.contains("hyper-v") {
-                        return ipv4.to_string();
-                    }
-                }
-            }
-        }
-        // Priority 2: 10.x.x.x
-        for (name, ip) in &interfaces {
-            if let std::net::IpAddr::V4(ipv4) = ip {
-                if !ipv4.is_loopback() && ipv4.octets()[0] == 10 {
-                    let n = name.to_lowercase();
-                    if !n.contains("wsl") && !n.contains("virtual") && !n.contains("hyper-v") {
-                        return ipv4.to_string();
-                    }
-                }
-            }
-        }
-        // Priority 3: any non-loopback, non-virtual IPv4
-        for (name, ip) in &interfaces {
-            if let std::net::IpAddr::V4(ipv4) = ip {
-                if !ipv4.is_loopback() {
-                    let n = name.to_lowercase();
-                    if !n.contains("wsl") && !n.contains("virtual") && !n.contains("hyper-v") {
-                        return ipv4.to_string();
-                    }
-                }
-            }
-        }
-    }
-    local_ip_address::local_ip()
+    crate::network::main_address()
         .map(|ip| ip.to_string())
-        .unwrap_or_else(|_| "127.0.0.1".to_string())
+        .unwrap_or_else(|| "127.0.0.1".to_string())
+}
+
+/// Listen for searching phones on every network this PC is in. Again after a
+/// change, because a network that went away takes its membership with it.
+fn join_everywhere(socket: &std::net::UdpSocket, group: &std::net::Ipv4Addr, networks: &[std::net::Ipv4Addr]) {
+    for ip in networks {
+        let _ = socket.leave_multicast_v4(group, ip);
+        let _ = socket.join_multicast_v4(group, ip);
+    }
 }
 
 pub fn device_description_xml() -> String {
@@ -250,8 +224,18 @@ pub fn start_ssdp_listener() {
             let std_socket: std::net::UdpSocket = socket.into();
             let _ = std_socket.set_read_timeout(Some(std::time::Duration::from_millis(200)));
             let mut buf = [0u8; 2048];
+            let mut networks = Vec::new();
+            let mut looked: Option<std::time::Instant> = None;
 
             while RUNNING.load(Ordering::SeqCst) {
+                if looked.is_none_or(|at| at.elapsed().as_secs() >= 5) {
+                    looked = Some(std::time::Instant::now());
+                    let now = crate::network::addresses();
+                    if now != networks {
+                        join_everywhere(&std_socket, &multi_addr, &now);
+                        networks = now;
+                    }
+                }
                 match std_socket.recv_from(&mut buf) {
                     Ok((len, src)) => {
                         let msg = String::from_utf8_lossy(&buf[..len]);
@@ -263,7 +247,10 @@ pub fn start_ssdp_listener() {
                             let is_root = msg.contains("upnp:rootdevice");
                             let is_all = msg.contains("ssdp:all");
 
-                            let lan_ip = best_lan_ip();
+                            // the address that this phone can reach
+                            let lan_ip = crate::network::address_towards(src.ip())
+                                .map(|ip| ip.to_string())
+                                .unwrap_or_else(best_lan_ip);
                             let port = crate::aircast::http_stream::http_port();
                             let d_uuid = dial_uuid();
                             let dlna_uuid = crate::aircast::dlna::dlna_uuid();

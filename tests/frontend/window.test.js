@@ -17,12 +17,14 @@ function el(id = '') {
     id, tagName: 'DIV', value: '', textContent: '', title: '', hidden: false, checked: false, dataset: {}, attrs: {}, kids: [], options: [], offsetHeight: 120,
     style: { setProperty() {} },
     classList: { add: (c) => cls.add(c), remove: (c) => cls.delete(c), contains: (c) => cls.has(c), toggle(c, f) { (f === undefined ? !cls.has(c) : f) ? cls.add(c) : cls.delete(c); } },
-    setAttribute(k, v) { e.attrs[k] = v; }, append(...k) { e.kids.push(...k); }, replaceChildren(...k) { e.kids = k; }, scrollTo() {}, add(o) { e.options.push(o); },
+    setAttribute(k, v) { e.attrs[k] = v; }, getAttribute: (k) => (k in e.attrs ? e.attrs[k] : null), get children() { return e.kids; }, append(...k) { e.kids.push(...k); }, replaceChildren(...k) { e.kids = k; }, scrollTo() {}, add(o) { e.options.push(o); },
     addEventListener(t, f) { (on[t] = on[t] || []).push(f); },
     fire(t, ev = {}) { return Promise.all((on[t] || []).map((f) => f({ target: e, preventDefault() {}, ...ev }))); },
     getBoundingClientRect: () => ({ left: 0, top: 40, right: 36, bottom: 40, width: 300, height: 300 }),
     contains: () => false, focus() {}, blur() {}
   };
+  let text = '';
+  Object.defineProperty(e, 'textContent', { get: () => text, set(t) { text = t; e.kids = []; } }); // new text replaces what was inside
   Object.defineProperty(e, 'firstElementChild', { get: () => (e.first = e.first || el()) });
   Object.defineProperty(e, 'length', { set(n) { e.options.length = n; } });
   return e;
@@ -45,6 +47,7 @@ function start(files, replies = {}) {
   const box = {
     console, setTimeout, clearTimeout, clearInterval: (i) => { timers[i] = null; }, setInterval: (f) => timers.push(f) - 1,
     Date, Promise, JSON, Math, Object, Set, String, Number, RegExp, isNaN, parseInt,
+    URLSearchParams, AbortController, fetch: async () => ({ ok: true, status: 200, json: async () => replies.lrclib }),
     Option: function (t, v) { this.text = t; this.value = v; },
     document: doc, navigator: { clipboard: { writeText: async () => {} } }, location: { hash: '' },
     localStorage: { getItem: () => null, setItem() {} }, requestAnimationFrame: (f) => setTimeout(f, 0),
@@ -63,6 +66,7 @@ function start(files, replies = {}) {
   return {
     box, els, calls, timers, body: doc.body, $: doc.getElementById,
     emit: (n, payload) => events[n]({ payload }), key: (k) => winOn.keydown.forEach((f) => f({ key: k, target: el(), preventDefault() {} })),
+    focus: () => winOn.focus.forEach((f) => f()),
     events, resize(w, h) { box.innerWidth = w; box.innerHeight = h; winOn.resize.forEach((f) => f()); },
     last: (cmd) => calls.filter((c) => c.cmd === cmd).pop(), count: (cmd) => calls.filter((c) => c.cmd === cmd).length
   };
@@ -84,7 +88,7 @@ const words = (e) => e.textContent + e.kids.map(words).join('');
 
 describe('every element and command the page uses exists', () => {
   it('ids', () => {
-    for (const [html, js] of [['index.html', 'app.js'], ['settings.html', 'settings.js']]) {
+    for (const [html, js] of [['index.html', 'app.js'], ['settings.html', 'settings.js'], ['menu.html', 'menu.js']]) {
       const ids = new Set([...read(html).matchAll(/id="([\w-]+)"/g)].map((m) => m[1]));
       for (const [, id] of read(js).matchAll(/\$\("([\w-]+)"\)/g)) assert.ok(ids.has(id), `${js} uses #${id}`);
       for (const [, id] of (read(html) + read(js)).matchAll(/"#(i-[\w]+)"/g)) assert.ok(ids.has(id), `icon ${id}`);
@@ -93,7 +97,7 @@ describe('every element and command the page uses exists', () => {
   it('commands are registered in Rust with the same argument names', () => {
     const rs = ['lib.rs', 'shell.rs'].map((f) => fs.readFileSync(path.join(__dirname, '../../src-tauri/src', f), 'utf8')).join('\n');
     const list = rs.match(/generate_handler!\[([\s\S]*?)\]/)[1];
-    const js = read('app.js') + read('common.js') + read('settings.js');
+    const js = read('app.js') + read('common.js') + read('settings.js') + read('menu.js');
     for (const [, cmd] of js.matchAll(/call\("(\w+)"/g)) assert.match(list, new RegExp(`\\b${cmd}\\b`), cmd);
     for (const [, cmd, args] of js.matchAll(/call\("(\w+)", \{([^}]*)\}/g)) {
       const params = rs.match(new RegExp(`fn ${cmd}\\(([\\s\\S]*?)\\)\\s*(->|\\{)`))[1];
@@ -114,11 +118,81 @@ describe('waiting', () => {
   });
   it('shows what went wrong and a way to try again', async () => {
     const t = await main();
-    t.emit('airplay://status', { state: 'error', detail: 'UxPlay not found' });
-    assert.equal(t.$('hint').textContent, 'UxPlay not found');
+    t.emit('airplay://status', { state: 'error', detail: 'Engine terminated' });
+    assert.match(t.$('hint').textContent, /^Engine terminated\. Music still works\.$/);
     assert.equal(t.$('retry').hidden, false);
     await t.$('retry').fire('click');
     assert.equal(t.count('start_airplay_receiver'), 1);
+  });
+});
+
+describe('starting', () => {
+  it('news that comes while it asks counts more than the answer', async () => {
+    let answer;
+    const t = await main({ receiver_state: { state: 'starting', detail: 'Mirr' }, audio_get_volume: () => new Promise((r) => { answer = r; }) });
+    t.emit('airplay://status', { state: 'ready', detail: '' });
+    answer(50); await tick();
+    assert.match(t.$('say').textContent, /Screen Mirroring/);
+  });
+});
+
+describe('the firewall', () => {
+  const wall = (blocked, unasked = [], network = 'Public') => ({ blocked, unasked, network });
+  it('says what to tick when Windows turns phones away', async () => {
+    const t = await main({ firewall_state: wall(['Mirr', 'UxPlay']) });
+    assert.match(words(t.$('hint')), /tick Mirr and UxPlay under Public\. Open firewall settings$/);
+    await t.$('hint').kids[0].fire('click');
+    assert.equal(t.count('open_firewall_settings'), 1);
+  });
+  it('is quiet when phones get in, or when it cannot tell', async () => {
+    for (const firewall_state of [wall([]), null, () => { throw 'no'; }]) {
+      const t = await main({ firewall_state });
+      assert.equal(words(t.$('hint')), 'Drop a file here to send it.');
+    }
+  });
+  it('waits while Windows is still asking, and notices when it is solved', async () => {
+    let now = wall([], ['UxPlay'], 'Private');
+    const t = await main({ firewall_state: () => now });
+    const again = async () => { t.focus(); await tick(); return words(t.$('hint')); };
+    assert.equal(words(t.$('hint')), 'Drop a file here to send it.');
+    assert.match(await again(), /tick UxPlay under Private/);
+    now = wall([]);
+    assert.equal(await again(), 'Drop a file here to send it.');
+  });
+});
+
+describe('two PCs with one name', () => {
+  it('shows the new name and says why', async () => {
+    const t = await main();
+    t.emit('settings://changed', { ...SETTINGS, broadcastName: 'Desk (OMEN)' });
+    t.emit('airplay://renamed', { was: 'Desk', name: 'Desk (OMEN)' });
+    assert.equal(t.$('name').textContent, 'Desk (OMEN)');
+    for (const state of ['starting', 'ready']) t.emit('airplay://status', { state, detail: '' }); // it starts again under the new name
+    assert.match(words(t.$('hint')), /already called Desk\. Your phone now shows this PC as Desk \(OMEN\)\./);
+    await t.$('hint').kids[1].fire('click');
+    assert.equal(words(t.$('hint')), 'Drop a file here to send it.');
+  });
+});
+
+describe('without UxPlay', () => {
+  it('says that music works, and what the screen needs', async () => {
+    const t = await main();
+    t.emit('airplay://status', { state: 'missing', detail: "UxPlay isn't installed" });
+    assert.match(t.$('say').textContent, /^For music, tap AirPlay/);
+    assert.match(t.$('hint').textContent, /install UxPlay, then press Try again/);
+    assert.equal(t.$('retry').hidden, false);
+    t.emit('airplay://status', { state: 'asking' });
+    assert.match(t.$('say').textContent, /UxPlay has a question/);
+    t.emit('airplay://status', { state: 'missing', detail: "UxPlay isn't installed" });
+    t.emit('settings://changed', { receiverMode: 'airplay1' });
+    assert.match(t.$('say').textContent, /can't show your phone's screen yet/);
+    t.emit('airplay://status', { state: 'ready' });
+    assert.match(t.$('say').textContent, /Screen Mirroring/);
+  });
+  it('a second try that fails keeps the reason', async () => {
+    const t = await main({ start_airplay_receiver: () => { t.emit('airplay://status', { state: 'missing' }); throw "UxPlay isn't installed"; } });
+    await t.$('retry').fire('click'); await tick();
+    assert.match(t.$('hint').textContent, /install UxPlay, then press Try again/);
   });
 });
 
@@ -198,6 +272,29 @@ describe('music', () => {
     t.emit('dacp://state', { available: true });
     assert.equal(t.$('nextBtn').hidden, false);
   });
+  it('opens in one size, and offers the next songs once the phone has sent some', async () => {
+    const t = await main();
+    play(t); await tick();
+    const { w, h } = t.last('set_window_shape').args;
+    assert.deepEqual([w, h], [320, 551]);
+    assert.equal(t.$('queueBtn').hidden, true);
+    t.emit('airplay2://upnext', [{ id: '1', title: 'Later', artist: 'Band' }]);
+    assert.equal(t.$('queueBtn').hidden, false);
+    assert.equal(t.$('queueBtn').title, 'Next: Later, Band');
+    await t.$('queueBtn').fire('click');
+    assert.deepEqual([t.$('queue').hidden, t.$('queueBtn').attrs['aria-expanded']], [false, 'true']);
+    t.emit('airplay2://upnext', []);
+    assert.deepEqual([t.$('queue').hidden, t.$('queueBtn').hidden], [true, true]);
+  });
+  it('lies on glass that suits the cover, and only there', async () => {
+    const t = await main();
+    assert.equal(t.box.toneOf([250, 250, 240, 255, 200, 210, 220, 255]), 'light');
+    assert.equal(t.box.toneOf([10, 10, 40, 255, 250, 250, 240, 255, 0, 0, 0, 255]), 'dark');
+    play(t); await tick();
+    assert.equal(t.$('wins').classList.contains('lg'), true);
+    await t.emit('mirror://started', { width: 9, height: 16 });
+    assert.equal(t.$('wins').classList.contains('lg'), false);
+  });
   it('pauses an AirPlay 2 session here', async () => {
     const t = await main();
     play(t); t.emit('airplay2://session', { active: true }); t.emit('nowplaying://progress', { position: 5, duration: 60 });
@@ -213,14 +310,98 @@ describe('music', () => {
     t.emit('mirror://ended');
     assert.equal(t.body.dataset.mode, 'music');
   });
-  it('volume goes to the phone when it can be reached, else to this PC', async () => {
+  it('its volume slider is its own, whatever the phone can take', async () => {
     const t = await main();
     t.$('vol').value = '30'; await t.$('vol').fire('input'); await tick(60);
     assert.equal(t.last('audio_set_volume').args.pct, 30);
     t.emit('dacp://state', { available: true });
     t.$('vol').value = '0'; await t.$('vol').fire('input'); await tick(60);
-    assert.equal(t.last('dacp_set_volume').args.pct, 0);
+    assert.equal(t.last('audio_set_volume').args.pct, 0);
+    assert.equal(t.last('dacp_set_volume'), undefined);
     assert.equal(t.$('volIcon').attrs.href, '#i-mute');
+  });
+  it('says where the phone put the PC\'s volume, and leaves its own slider alone', async () => {
+    const t = await main();
+    play(t); t.$('vol').value = '70';
+    t.emit('audio://pc-volume', { volume: 45 });
+    assert.equal(words(t.$('stripNote')), 'PC volume 45%');
+    assert.equal(t.$('vol').value, '70');
+    t.emit('localsend://received', { name: 'a.pdf' }); t.emit('audio://pc-volume', { volume: 50 });
+    assert.match(words(t.$('stripNote')), /Received a\.pdf/);
+  });
+});
+
+/* a phone that plays from a queue, and sends its list a moment after each change */
+describe('going to a song of the list', () => {
+  const SONGS = ['Now', 'One', 'Two', 'Three', 'Four'].map((title, i) => ({ id: 'id-' + i, title, artist: 'Band', cover: null }));
+  const phone = async ({ commands = [4, 131], direct = () => true, onSkip = () => {} } = {}) => {
+    const p = { order: [...SONGS] };
+    const changed = () => {
+      const now = p.order[0];
+      setTimeout(() => p.t.emit('nowplaying://meta', { title: now.title, artist: now.artist }), 5);
+      setTimeout(() => p.t.emit('airplay2://upnext', p.order.slice(1)), 30);
+    };
+    p.t = await main({
+      airplay2_play_queued: ({ id }) => {
+        if (direct(id)) { p.order = p.order.slice(p.order.findIndex((s) => s.id === id)); changed(); }
+        return direct(id) === false ? 404 : 200;
+      },
+      airplay2_skip: ({ count }) => { p.order = p.order.slice(count - onSkip(p, count) || count); changed(); return 200; }
+    });
+    p.t.emit('nowplaying://session', { active: true }); p.t.emit('airplay2://session', { active: true });
+    p.t.emit('airplay2://remote', { available: true, commands });
+    p.t.emit('nowplaying://meta', { title: 'Now', artist: 'Band' }); p.t.emit('airplay2://upnext', SONGS.slice(1));
+    p.pick = (i) => p.t.box.playFromList(SONGS[i]);
+    return p;
+  };
+  it('asks for that very song when the phone can do that', async () => {
+    const p = await phone();
+    await p.pick(3); await tick(50);
+    assert.deepEqual([p.order[0].title, p.t.last('airplay2_play_queued').args.id, p.t.count('airplay2_skip')], ['Three', 'id-3', 0]);
+    assert.equal(p.t.$('queueBtn').title, 'Next: Four, Band');
+  });
+  it('skips three times for a song that is three away when it can\'t', async () => {
+    const p = await phone({ commands: [4] });
+    await p.pick(3); await tick(50);
+    assert.deepEqual([p.order[0].title, p.t.last('airplay2_skip').args.count, p.t.count('airplay2_skip'), p.t.count('airplay2_play_queued')], ['Three', 3, 1, 0]);
+  });
+  it('skips when the phone refuses the direct way, and remembers that', async () => {
+    const p = await phone({ direct: () => false });
+    await p.pick(1); await p.pick(3); await tick(50);
+    assert.deepEqual([p.order[0].title, p.t.count('airplay2_play_queued'), p.t.count('airplay2_skip')], ['Three', 1, 2]);
+  });
+  it('counts again when a skip got lost', async () => {
+    let lost = 1;
+    const p = await phone({ commands: [4], onSkip: () => (lost ? lost-- : 0) });
+    await p.pick(3); await tick(50);
+    assert.deepEqual([p.order[0].title, p.t.count('airplay2_skip'), p.t.last('airplay2_skip').args.count], ['Three', 2, 1]);
+  });
+  it('a second pick takes the place of the first', async () => {
+    const p = await phone();
+    p.pick(1); await p.pick(4); await tick(50);
+    assert.equal(p.order[0].title, 'Four');
+    assert.equal(p.t.count('airplay2_skip'), 0);
+  });
+  it('does nothing when the phone takes neither', async () => {
+    const p = await phone({ commands: [0, 1] });
+    await p.pick(2);
+    assert.equal(p.t.count('airplay2_play_queued') + p.t.count('airplay2_skip'), 0);
+  });
+  it('moves the song to a line of its lyrics and lights it at once', async () => {
+    const p = await phone({ commands: [24] });
+    const t = p.t;
+    t.emit('nowplaying://progress', { position: 50, duration: 200 });
+    t.box.fetch = async () => ({ ok: true, status: 200, json: async () => ({ duration: 200, syncedLyrics: '[00:01.00] a\n[00:20.00] b\n[00:49.00] c\n[01:30.00] d' }) });
+    await t.$('lyricsBtn').fire('click'); await tick(60);
+    const lines = t.$('lyrics').kids[0].kids;
+    const lit = () => lines.filter((l) => l.classList.contains('now')).map((l) => l.textContent).join();
+    assert.equal(lit(), 'c');
+    t.box.jumpToLine(1);
+    assert.equal(lit(), 'b');
+    assert.ok(Math.abs(t.last('airplay2_seek').args.seconds - 19.85) < 0.001);
+    t.emit('airplay2://flushed', {}); t.emit('nowplaying://progress', { position: 20, duration: 200 });
+    t.timers.forEach((f) => f && f());
+    assert.equal(lit(), 'b');
   });
 });
 
@@ -252,6 +433,31 @@ describe('the menu', () => {
     assert.deepEqual({ ...t.last('aircast_set_volume').args }, { target: '10.0.0.9', volume: 25 });
     await t.$('castStop').fire('click');
     assert.equal(t.count('stop_aircast'), 1);
+  });
+  it('its button closes it again instead of opening a second one', async () => {
+    const t = await main();
+    await open(t);
+    assert.equal(t.$('moreBtn').attrs['aria-expanded'], 'true');
+    const n = t.count('popup_menu');
+    t.emit('menu://closed'); t.$('moreBtn').fire('pointerdown'); // the press outside closes it, and is the button's own
+    await t.$('moreBtn').fire('click'); await tick();
+    assert.deepEqual([t.count('popup_menu'), t.$('moreBtn').attrs['aria-expanded']], [n, 'false']);
+  });
+  it('stays on the screen, with every submenu', async () => {
+    const { arrange } = start(['common.js', 'menu.js']).box;
+    const on = (want) => {
+      const at = arrange({ width: 1200, height: 700, ...want }, { w: 260, h: 200 }, [{ w: 200, h: 100, top: 6 }, { w: 300, h: 400, top: 110 }]);
+      for (const r of [at.main, ...at.subs]) {
+        assert.ok(r.x >= 0 && r.y >= 0 && r.x + r.w <= 1200 && r.y + r.h <= 700, JSON.stringify(r));
+        assert.ok(r.x >= at.room.x && r.y >= at.room.y && r.x + r.w <= at.room.x + at.room.w && r.y + r.h <= at.room.y + at.room.h);
+      }
+      for (const s of at.subs) assert.ok(s.x >= at.main.x + at.main.w || s.x + s.w <= at.main.x, 'a submenu covers its menu');
+      return at;
+    };
+    assert.deepEqual({ ...on({ x: 100, y: 50 }).main }, { x: 100, y: 50, w: 260, h: 200 });
+    const low = on({ x: 1190, y: 690 }); // no room on the right
+    assert.ok(low.subs[0].x < low.main.x);
+    on({ x: -80, y: -20 });
   });
   it('stopping drops the phone by restarting the receiver', async () => {
     const t = await main();
@@ -308,7 +514,7 @@ describe('settings window', () => {
   });
   it('does not wake a receiver that was stopped, nor take an empty name', async () => {
     const t = await settingsWindow({ receiver_state: { state: 'stopped' } });
-    t.$('picture').value = 'smooth'; await t.$('picture').fire('change'); await tick();
+    t.$('picture').value = 'saver'; await t.$('picture').fire('change'); await tick();
     assert.equal(t.last('update_settings').args.restartReceiver, false);
     const n = t.count('update_settings');
     t.$('broadcastName').value = '  '; await t.$('broadcastName').fire('change'); await tick();

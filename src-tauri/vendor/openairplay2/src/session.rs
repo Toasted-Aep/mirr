@@ -40,12 +40,15 @@ pub struct Session {
     /// `SessionStarted` (a display shows it; nothing else uses it).
     peer_ip: IpAddr,
     tasks: Vec<JoinHandle<()>>,
+    /// Receives the music and hands it to the player.
+    audio: Option<JoinHandle<()>>,
     /// Captured at SETUP phase 2, for audio decrypt/decode.
     stream_key: Option<Vec<u8>>,
     audio_format: Option<u64>,
     stream_type: Option<u64>,
-    /// AirPlay volume in dB (0 = full, −30 ≈ min, −144 = mute).
-    volume: f32,
+    /// AirPlay volume in dB (0 = full, −30 ≈ min, −144 = mute). `None` until
+    /// the sender has set one.
+    volume: Option<f32>,
     /// Creates the host's sink at SETUP phase 2.
     sink_factory: SinkFactory,
     /// Where session milestones are reported to the host.
@@ -97,7 +100,7 @@ impl Session {
             stream_key: None,
             audio_format: None,
             stream_type: None,
-            volume: 0.0,
+            volume: None,
             sink_factory,
             remote: RemoteLink::new(events.clone()),
             secret: None,
@@ -109,6 +112,7 @@ impl Session {
             session_active: false,
             pending_metadata: None,
             pending_artwork: None,
+            audio: None,
             player: None,
             player_control: None,
             flush_until_seq: Arc::new(AtomicU64::new(0)),
@@ -307,6 +311,7 @@ impl Session {
     /// Bind the buffered-audio TCP data channel and start the
     /// receive → decrypt → decode → play pipeline. Returns the bound port.
     async fn start_buffered_audio(&mut self) -> io::Result<u16> {
+        self.stop_audio();
         let listener = TcpListener::bind(SocketAddr::new(self.local_ip, 0)).await?;
         let port = listener.local_addr()?.port();
 
@@ -345,7 +350,7 @@ impl Session {
                 self.player_control = Some(player.sender());
                 self.player = Some(player);
                 let max_queued = crate::player::max_queued_samples(rate, channels);
-                self.tasks.push(tokio::spawn(buffered_audio(
+                self.audio = Some(tokio::spawn(buffered_audio(
                     listener,
                     decryptor,
                     decoder,
@@ -408,10 +413,12 @@ impl Session {
 
     /// Answer a `GET_PARAMETER` query. A sender asks `volume\r\n` during setup
     /// and expects `volume: <dB>\r\n` back (an empty response makes it abort).
+    /// It then starts at that volume, so the host is asked where that is.
     pub fn get_parameter(&self, body: &[u8]) -> Vec<u8> {
         let query = String::from_utf8_lossy(body);
         if query.trim() == "volume" {
-            format!("volume: {:.6}\r\n", self.volume).into_bytes()
+            let volume = self.volume.unwrap_or_else(crate::start_volume);
+            format!("volume: {volume:.6}\r\n").into_bytes()
         } else {
             debug!("GET_PARAMETER for unknown parameter: {query:?}");
             Vec::new()
@@ -446,7 +453,7 @@ impl Session {
             let line = line.trim();
             if let Some(v) = line.strip_prefix("volume:") {
                 if let Ok(db) = v.trim().parse::<f32>() {
-                    self.volume = db;
+                    self.volume = Some(db);
                     debug!("SET_PARAMETER volume {db} dB");
                     self.send_event(Event::Volume { db });
                 }
@@ -541,10 +548,22 @@ impl Session {
         debug!("ack {method}");
     }
 
-    /// Handle `TEARDOWN`: the sender is done with the stream.
+    /// Handle `TEARDOWN`: the sender is done with the stream. It may keep the
+    /// connection and set up a new one later.
     pub fn teardown(&mut self) {
         debug!("ack TEARDOWN");
+        self.stop_audio();
         self.end_session();
+    }
+
+    /// Silence at once. The sender sends far ahead, so without this the music
+    /// already here would play on, a minute of it or more.
+    fn stop_audio(&mut self) {
+        if let Some(audio) = self.audio.take() {
+            audio.abort();
+        }
+        self.player_control = None;
+        self.player = None; // stops the playback thread and closes the output
     }
 
     /// Report `SessionEnded` once per started session.
@@ -559,6 +578,7 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
+        self.stop_audio();
         self.end_session();
         for task in self.tasks.drain(..) {
             task.abort();
@@ -825,6 +845,42 @@ mod tests {
         drop(session);
         assert_eq!(events.try_recv(), Ok(Event::SessionEnded));
         assert!(events.try_recv().is_err());
+    }
+
+    /// Counts what reaches the speakers, at the pace of real ones.
+    struct SlowSink(Arc<AtomicU64>);
+
+    impl AudioSink for SlowSink {
+        fn write(&mut self, _pcm: &[i16]) {
+            std::thread::sleep(Duration::from_millis(3));
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+        fn flush(&mut self) {}
+    }
+
+    #[tokio::test]
+    async fn teardown_stops_the_sound_and_a_new_stream_plays() {
+        let (tx, _events) = tokio::sync::mpsc::unbounded_channel();
+        let written = Arc::new(AtomicU64::new(0));
+        let count = written.clone();
+        let factory: SinkFactory = Arc::new(move |_, _| Box::new(SlowSink(count.clone())));
+        let mut session = Session::new(local(), peer(), factory, tx);
+        let wait = || tokio::time::sleep(Duration::from_millis(60));
+
+        for _ in 0..2 {
+            let before = written.load(Ordering::Relaxed);
+            start_stream(&mut session).await;
+            // about 10 seconds of music, sent ahead
+            let player = session.player_control.clone().unwrap();
+            (0..400).for_each(|seq| player.play(seq, 0, vec![1; 2048]));
+            wait().await;
+            assert!(written.load(Ordering::Relaxed) > before, "it plays");
+
+            session.teardown();
+            let at_the_end = written.load(Ordering::Relaxed);
+            wait().await;
+            assert_eq!(written.load(Ordering::Relaxed), at_the_end, "it stops with the session");
+        }
     }
 
     #[tokio::test]

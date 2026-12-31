@@ -46,8 +46,13 @@ pub fn start_cast(target_ip: &str, app: Option<&AppHandle>) -> anyhow::Result<()
     let target_str = target_ip.to_string();
     let app_handle = app.cloned();
 
-    // Determine our LAN IP to format the stream URL
-    let lan_ip = crate::aircast::dial::best_lan_ip();
+    // The address at which that speaker can reach this PC
+    let lan_ip = target_str
+        .parse()
+        .ok()
+        .and_then(crate::network::address_towards)
+        .map(|ip| ip.to_string())
+        .unwrap_or_else(crate::aircast::dial::best_lan_ip);
     let stream_url = crate::aircast::http_stream::stream_url(&lan_ip);
 
     eprintln!("[aircast-sender] Connecting to Google Cast at {target_str}:8009 with stream {stream_url}");

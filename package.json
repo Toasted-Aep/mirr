@@ -1,6 +1,6 @@
 {
   "name": "mirr",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "private": true,
   "description": "Your iPhone's screen and music on your Windows PC",
   "scripts": {

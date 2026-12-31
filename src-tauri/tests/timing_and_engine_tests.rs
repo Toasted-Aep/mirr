@@ -219,11 +219,11 @@ mod tier1_feature_coverage {
         assert!(!fn_body.contains(r#""-vc""#), "build_uxplay_cmd must not pass -vc flag");
     }
 
-    // Features 4 and 5: the three pictures in the settings window
+    // Features 4 and 5: the two pictures in the settings window
     #[test]
-    fn test_tier1_f4_01_settings_page_offers_the_three_pictures() {
+    fn test_tier1_f4_01_settings_page_offers_the_two_pictures() {
         let content = fs::read_to_string(settings_path("settings.html")).expect("read settings.html");
-        for id in ["low", "smooth", "saver"] {
+        for id in ["low", "saver"] {
             assert!(content.contains(&format!(r#"<option value="{id}">"#)), "settings.html must offer {id}");
         }
     }
@@ -233,7 +233,6 @@ mod tier1_feature_coverage {
         let content = fs::read_to_string(settings_path("settings.js")).expect("read settings.js");
         for line in [
             "low: { fps: 60, vsync: false }",
-            "smooth: { fps: 60, vsync: true }",
             "saver: { fps: 30, vsync: false }",
         ] {
             assert!(content.contains(line), "settings.js must keep {line}");
@@ -265,7 +264,7 @@ mod tier2_boundary_and_corner_cases {
     }
 
     #[test]
-    fn test_tier2_b1_02_vsync_true_produces_bare_vsync() {
+    fn test_tier2_b1_02_vsync_true_never_syncs_to_the_clock() {
         let cfg = EngineConfig {
             vsync: true,
             ..Default::default()
@@ -273,8 +272,7 @@ mod tier2_boundary_and_corner_cases {
         let args = uxplay_args(&cfg, false, false);
         let pos = args.iter().position(|a| a == "-vsync").expect("find -vsync");
         let next = args.get(pos + 1);
-        assert_ne!(next, Some(&"no".to_string()), "When vsync is true, next arg must not be 'no'");
-        assert_ne!(next, Some(&"yes".to_string()), "When vsync is true, next arg must not be 'yes'");
+        assert_eq!(next, Some(&"no".to_string()), "UxPlay's sync can hold the first picture for 57 years");
     }
 
     #[test]
@@ -283,8 +281,8 @@ mod tier2_boundary_and_corner_cases {
         for _ in 0..5 {
             cfg.vsync = true;
             let args_true = uxplay_args(&cfg, false, false);
-            assert!(args_true.contains(&"-vsync".to_string()));
-            assert!(!args_true.contains(&"no".to_string()));
+            let pos = args_true.iter().position(|a| a == "-vsync").unwrap();
+            assert_eq!(args_true.get(pos + 1), Some(&"no".to_string()));
 
             cfg.vsync = false;
             let args_false = uxplay_args(&cfg, false, false);
@@ -556,8 +554,7 @@ mod tier3_cross_feature_combinations {
         assert!(args.contains(&"-fps".to_string()));
         assert!(args.contains(&"60".to_string()));
         assert!(args.contains(&"-nofreeze".to_string()));
-        assert!(args.contains(&"-vsync".to_string()));
-        assert!(!args.contains(&"no".to_string()));
+        assert!(args.windows(2).any(|w| w == ["-vsync", "no"]));
         assert!(!args.contains(&"yes".to_string()));
         assert!(args.contains(&"-as".to_string()));
         assert!(args.contains(&"-vd".to_string()));
@@ -662,21 +659,13 @@ mod tier3_cross_feature_combinations {
                 expected_fps
             );
 
-            if expected_vsync {
-                assert!(
-                    args.contains(&"-vsync".to_string()) && !args.contains(&"no".to_string()),
-                    "Preset {} must emit -vsync without 'no'",
-                    preset_key
-                );
-            } else {
-                let pos = args.iter().position(|a| a == "-vsync").unwrap();
-                assert_eq!(
-                    args.get(pos + 1),
-                    Some(&"no".to_string()),
-                    "Preset {} must emit -vsync no",
-                    preset_key
-                );
-            }
+            let pos = args.iter().position(|a| a == "-vsync").unwrap();
+            assert_eq!(
+                args.get(pos + 1),
+                Some(&"no".to_string()),
+                "Preset {} must emit -vsync no",
+                preset_key
+            );
         }
     }
 }

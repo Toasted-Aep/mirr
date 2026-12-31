@@ -9,7 +9,8 @@
 //!   * AirCast (PC -> speakers) SEND   -> pyatv helper               `engines/aircast.exe`
 //!
 //! UxPlay is resolved from the bundled `engines/` resource dir first, then from
-//! the standard winget install (`leapbtw.uxplay`). It is spawned with a hidden
+//! the standard winget install (`leapbtw.uxplay`), whose version 2 is a tray app
+//! that `uxplay` knows how to start. It is spawned with a hidden
 //! console (CREATE_NO_WINDOW) inside a kill-on-close Job Object (no orphans if
 //! Mirr dies), its output is parsed for connection state, and its video window
 //! is docked into the main UI by `embed`.
@@ -17,23 +18,23 @@
 use std::collections::VecDeque;
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
-use std::process::{Child, ChildStderr, ChildStdout, Command, Stdio};
+use std::process::{Child, Command};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 use serde_json::json;
 use tauri::{AppHandle, Emitter, Manager};
 
-#[cfg(windows)]
-use std::os::windows::process::CommandExt;
-
-/// Win32: don't create a console window for the child process.
-#[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-/// Default install location of the winget UxPlay package (`leapbtw.uxplay`).
-const UXPLAY_INSTALL: &str = r"C:\Program Files (x86)\uxplay-windows\_internal";
+/// Install location of version 1 of the winget UxPlay package (`leapbtw.uxplay`).
+fn uxplay_install() -> PathBuf {
+    std::env::var_os("ProgramFiles(x86)")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Program Files (x86)"))
+        .join("uxplay-windows")
+        .join("_internal")
+}
 
 fn default_receiver_mode() -> String {
     "dual".to_string()
@@ -66,6 +67,8 @@ pub struct EngineConfig {
     pub auto_theater: bool,
     pub audio_output_device: String,
     pub auto_switch_audio_output: bool,
+    /// Not used any more: it sent music to a Dolby output that Windows didn't
+    /// use. Kept so that settings files stay the same.
     #[serde(default = "default_true")]
     pub prefer_dolby_atmos: bool,
     #[serde(default = "default_true")]
@@ -109,7 +112,7 @@ impl Default for EngineConfig {
 }
 
 pub struct AirplayChild {
-    pub child: Arc<Mutex<Child>>,
+    pub child: Arc<Mutex<crate::uxplay::Engine>>,
     pub generation: u64,
     pub intentional_stop: Arc<AtomicBool>,
     pub supervisor: Option<JoinHandle<()>>,
@@ -345,8 +348,7 @@ pub(crate) mod job {
         Some(Job(handle))
     });
 
-    pub fn assign(child: &std::process::Child) {
-        use std::os::windows::io::AsRawHandle;
+    pub fn assign(child: &impl std::os::windows::io::AsRawHandle) {
         if let Some(job) = JOB.as_ref() {
             unsafe {
                 let _ = AssignProcessToJobObject(job.0, HANDLE(child.as_raw_handle() as _));
@@ -374,7 +376,7 @@ fn resolve_uxplay(app: &AppHandle) -> anyhow::Result<(PathBuf, PathBuf, Option<P
         }
     }
     // 2) winget install
-    let base = PathBuf::from(UXPLAY_INSTALL);
+    let base = uxplay_install();
     let exe = base.join("bin").join("uxplay.exe");
     if exe.is_file() {
         let bin = base.join("bin");
@@ -391,9 +393,13 @@ fn resolve_uxplay(app: &AppHandle) -> anyhow::Result<(PathBuf, PathBuf, Option<P
         let bin = found.parent().unwrap().to_path_buf();
         return Ok((found, bin, None));
     }
-    Err(anyhow::anyhow!(
-        "UxPlay not found. Install it with:  winget install --id leapbtw.uxplay -e"
-    ))
+    // 4) version 2, which winget installs today
+    if let Some(app) = crate::uxplay::find_app() {
+        let bin = app.parent().unwrap().to_path_buf();
+        let lib = bin.join("lib").join("gstreamer-1.0");
+        return Ok((app, bin, lib.is_dir().then_some(lib)));
+    }
+    Err(anyhow::anyhow!("UxPlay isn't installed"))
 }
 
 /// Directory holding every uxplay export file (-md/-ca/-dacp).
@@ -456,6 +462,9 @@ fn find_dir_named(root: &std::path::Path, name: &str, depth: u32) -> Option<Path
 
 fn emit_status(app: &AppHandle, state: &str, detail: &str) {
     *LAST_STATE.lock().unwrap() = (state.to_string(), detail.to_string());
+    if state == "starting" && RENEWING.load(Ordering::SeqCst) {
+        return; // over in a moment, and the window needn't show it
+    }
     let _ = app.emit("airplay://status", json!({ "state": state, "detail": detail }));
 }
 
@@ -467,9 +476,7 @@ pub fn receiver_state() -> serde_json::Value {
 pub fn diagnostics(app: &AppHandle) -> serde_json::Value {
     let (state, detail) = LAST_STATE.lock().unwrap().clone();
     let cfg = get_config();
-    let lan_ip = local_ip_address::local_ip()
-        .map(|ip| ip.to_string())
-        .unwrap_or_else(|_| "127.0.0.1".to_string());
+    let lan_ip = crate::network::main_address().map(|ip| ip.to_string());
     let (ux_found, ux_path, d3d11) = match resolve_uxplay(app) {
         Ok((exe, _, plugins)) => {
             let has_d3d11 = plugins
@@ -492,17 +499,26 @@ pub fn diagnostics(app: &AppHandle) -> serde_json::Value {
         "vsync": cfg.vsync,
         "audioOutputDevice": cfg.audio_output_device,
         "autoSwitchAudioOutput": cfg.auto_switch_audio_output,
-        "preferDolbyAtmos": cfg.prefer_dolby_atmos,
         "localsendPort": crate::localsend::active_port(),
         "localsend_port_53317": crate::localsend::port_collision_status(),
         "airplay2Running": crate::airplay2::is_running(),
     })
 }
 
+/// The programs that phones connect to, by the names the user knows.
+pub fn programs_phones_reach(app: &AppHandle) -> Vec<(&'static str, PathBuf)> {
+    let mirr = std::env::current_exe().ok().map(|exe| ("Mirr", exe));
+    let uxplay = (get_config().receiver_mode != "airplay2")
+        .then(|| resolve_uxplay(app).ok())
+        .flatten()
+        .map(|(exe, _, _)| ("UxPlay", exe));
+    mirr.into_iter().chain(uxplay).collect()
+}
+
 pub fn is_airplay_receiver_running() -> bool {
     let st = STATE.lock().unwrap();
     if let Some(rx) = st.airplay_rx.as_ref() {
-        if let Ok(mut child) = rx.child.lock() {
+        if let Ok(child) = rx.child.lock() {
             if child.try_wait().ok().flatten().is_none() {
                 return true;
             }
@@ -540,18 +556,16 @@ pub fn build_uxplay_cmd(
         "-fps", &fps_str,
         "-nofreeze", // don't leave a frozen last frame after a connection reset
         "-d", "1",   // log SET_PARAMETER volume updates
-        "-db", "-0.1:0.0", // keep internal GStreamer attenuation near unity; Mirr scales PC master volume
-        "-vol", "1.0",
+        // Nearly no volume of its own: the phone's volume becomes the Windows
+        // volume. What the phone starts at, `-vol`, is added at each start.
+        "-db", "-0.1:0.0",
     ]);
 
-    // Presentation timing & QoS frame dropping:
-    // UxPlay accepts `-vsync` (with default 0ms audio offset) or `-vsync no`.
-    // Passing "yes" causes UxPlay to exit(1) with "unknown option yes, stopping".
-    if cfg.vsync {
-        cmd.arg("-vsync");
-    } else {
-        cmd.args(["-vsync", "no"]);
-    }
+    // Show every picture as it arrives. With `-vsync`, UxPlay (1.72 and 1.73.6)
+    // adds the clock difference twice when the first picture is older than its
+    // pipeline: that picture is then due in some 57 years, and the screen stays
+    // on it. It happened on 3 of 5 connections, so `cfg.vsync` isn't passed on.
+    cmd.args(["-vsync", "no"]);
 
     // Audio output sink / device selection
     let audio_dev = sanitize_audio_device(&cfg.audio_output_device);
@@ -581,6 +595,32 @@ pub fn build_uxplay_cmd(
     cmd
 }
 
+/// The same start for UxPlay 2: its options go into a file, and the few that
+/// can't stand there become settings of its GStreamer.
+fn app_command(cmd: &Command, cfg: &EngineConfig) -> std::io::Result<Command> {
+    if !crate::uxplay::profile_can_move(std::env::var_os("USERPROFILE"), std::env::var_os("APPDATA")) {
+        return Err(std::io::Error::other(
+            "this PC keeps its AppData folder somewhere else, which only UxPlay 1.72 can deal with",
+        ));
+    }
+    let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+    let output = sanitize_audio_device(&cfg.audio_output_device);
+    let there = crate::audio::list_devices().iter().any(|d| d.id == output);
+    let home = nowplaying_dir().with_file_name("uxplay-2");
+    crate::uxplay::write_options(&home, &crate::uxplay::options_line(&args, there))?;
+
+    let mut app = Command::new(cmd.get_program());
+    for (key, value) in cmd.get_envs() {
+        if let Some(value) = value {
+            app.env(key, value);
+        }
+    }
+    app.current_dir(nowplaying_dir())
+        .env("USERPROFILE", crate::uxplay::plain_path(&home))
+        .env("GST_PLUGIN_FEATURE_RANK", "d3d11videosink:MAX");
+    Ok(app)
+}
+
 /// The engine runs with a hidden console; its video output is docked into the
 /// main window by `embed::ensure_watcher`.
 pub fn start_airplay_receiver(app: &AppHandle) -> anyhow::Result<()> {
@@ -588,7 +628,7 @@ pub fn start_airplay_receiver(app: &AppHandle) -> anyhow::Result<()> {
     {
         let mut st = STATE.lock().unwrap();
         if let Some(rx) = st.airplay_rx.as_mut() {
-            if let Ok(mut child) = rx.child.lock() {
+            if let Ok(child) = rx.child.lock() {
                 if child.try_wait()?.is_none() {
                     return Ok(()); // already running
                 }
@@ -602,7 +642,7 @@ pub fn start_airplay_receiver(app: &AppHandle) -> anyhow::Result<()> {
         Ok(res) => res,
         Err(e) => {
             let msg = e.to_string();
-            emit_status(app, "error", &msg);
+            emit_status(app, "missing", &msg);
             let _ = app.emit("error", serde_json::json!({ "engine": "airplay", "message": &msg }));
             return Err(e);
         }
@@ -621,20 +661,27 @@ pub fn start_airplay_receiver(app: &AppHandle) -> anyhow::Result<()> {
         .is_some_and(|p| p.join("libgstd3d11.dll").is_file());
 
     let mut cmd = build_uxplay_cmd(&exe, &cfg, has_d3d11, exports_ok);
+    // The phone starts at the PC's volume, so connecting doesn't change it.
+    // Without `-vol` UxPlay says 100.
+    let volume = crate::audio::phone_start_volume();
+    if let Some(volume) = volume {
+        cmd.args(["-vol", &format!("{:.4}", (volume / 100.0).clamp(0.0, 1.0))]);
+    }
+    *START_VOLUME.lock().unwrap() = volume.unwrap_or(100.0);
 
-    cmd.current_dir(&bin)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    cmd.current_dir(&bin);
 
     // GStreamer needs its plugin dir and the bundled DLLs on PATH.
     if let Some(plugins) = &plugins {
         cmd.env("GST_PLUGIN_PATH", plugins)
             .env("GST_PLUGIN_SYSTEM_PATH", plugins);
     }
+    let app_version = crate::uxplay::is_app(&exe);
     // Isolate GStreamer registry cache into Mirr app data if not overridden by env
+    let registry = if app_version { "gst-registry-2.bin" } else { "gst-registry.bin" };
     if std::env::var_os("GST_REGISTRY_1_0").is_none() {
         if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
-            let cache_path = std::path::PathBuf::from(local_app).join("Mirr").join("gst-registry.bin");
+            let cache_path = std::path::PathBuf::from(local_app).join("Mirr").join(registry);
             if let Some(parent) = cache_path.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
@@ -644,11 +691,14 @@ pub fn start_airplay_receiver(app: &AppHandle) -> anyhow::Result<()> {
     let path = std::env::var("PATH").unwrap_or_default();
     cmd.env("PATH", format!("{};{}", bin.display(), path));
 
-    #[cfg(windows)]
-    cmd.creation_flags(CREATE_NO_WINDOW);
-
     // 3. Spawn child process without holding STATE.lock()
-    let mut child = match cmd.spawn() {
+    *SESSION.lock().unwrap() = Session::new();
+    #[cfg(windows)]
+    let quiet = crate::announce::quiet_start();
+    let started = if app_version { app_command(&cmd, &cfg) } else { Ok(cmd) }.and_then(|cmd| crate::uxplay::spawn(&cmd));
+    #[cfg(windows)]
+    drop(quiet);
+    let (child, stdout, stderr) = match started {
         Ok(c) => c,
         Err(e) => {
             let msg = format!("failed to start AirPlay engine ({}): {e}", exe.display());
@@ -660,11 +710,12 @@ pub fn start_airplay_receiver(app: &AppHandle) -> anyhow::Result<()> {
 
     #[cfg(windows)]
     {
-        job::assign(&child);
         crate::embed::set_engine_pid(child.id());
         crate::embed::ensure_watcher(app.clone());
     }
-    emit_status(app, "starting", &cfg.broadcast_name);
+    let bonjour_missing = !crate::uxplay::bonjour_installed();
+    // Version 2 asks in a window of its own whether to install it.
+    emit_status(app, if app_version && bonjour_missing { "asking" } else { "starting" }, &cfg.broadcast_name);
 
     crate::nowplaying::ensure_watcher(app.clone());
     crate::dacp::ensure_watcher(app.clone());
@@ -672,21 +723,9 @@ pub fn start_airplay_receiver(app: &AppHandle) -> anyhow::Result<()> {
     let generation = GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
     let intentional_stop = Arc::new(AtomicBool::new(false));
 
-    // 4. Extract stdio streams and spawn synchronized log reader and supervisor threads
-    let stdout_pipe = child.stdout.take();
-    let stderr_pipe = child.stderr.take();
-
-    let stdout_handle = if let Some(stdout) = stdout_pipe {
-        spawn_stdout_reader(app.clone(), stdout)
-    } else {
-        std::thread::spawn(|| ())
-    };
-
-    let stderr_handle = if let Some(stderr) = stderr_pipe {
-        spawn_stderr_reader(app.clone(), stderr)
-    } else {
-        std::thread::spawn(|| Vec::new())
-    };
+    // 4. Spawn synchronized log reader and supervisor threads
+    let stdout_handle = spawn_stdout_reader(app.clone(), stdout);
+    let stderr_handle = spawn_stderr_reader(app.clone(), stderr);
 
     let child_arc = Arc::new(Mutex::new(child));
     let sup_handle = spawn_supervisor(
@@ -696,6 +735,7 @@ pub fn start_airplay_receiver(app: &AppHandle) -> anyhow::Result<()> {
         stdout_handle,
         stderr_handle,
         intentional_stop.clone(),
+        bonjour_missing,
     );
 
     // 5. Store child in STATE under brief lock; kill and wait any old child OUTSIDE the lock
@@ -713,7 +753,7 @@ pub fn start_airplay_receiver(app: &AppHandle) -> anyhow::Result<()> {
 
     if let Some(old_rx) = old_to_kill {
         old_rx.intentional_stop.store(true, Ordering::SeqCst);
-        if let Ok(mut c) = old_rx.child.lock() {
+        if let Ok(c) = old_rx.child.lock() {
             let _ = c.kill();
         }
         if let Some(sup) = old_rx.supervisor {
@@ -724,16 +764,146 @@ pub fn start_airplay_receiver(app: &AppHandle) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Markers UxPlay prints when a mirroring session ends. The window watcher is
-/// the primary end-of-session signal; these catch the "frozen last frame"
-/// cases where UxPlay keeps the window alive.
+/// Lines UxPlay prints when the picture stops, whether or not the phone said
+/// goodbye. Lines about any other connection don't count: a phone has several.
 fn is_stream_stop_marker(line: &str) -> bool {
-    line.contains("teardown")
-        || line.contains("connection closed")
+    line.contains("raop_rtp_mirror tcp socket was closed")
+        || line.contains("raop_rtp_mirror exiting")
         || line.contains("connection reset")
+        || line.contains("lost connection with client")
         || line.contains("client silence")
         || line.contains("stopped mirroring")
         || line.contains("video renderer reset")
+}
+
+/// What the phone does with this UxPlay, read from UxPlay's own output.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+struct Session {
+    connections: u32,
+    /// A picture is coming in.
+    video: bool,
+    /// There was a picture since UxPlay was started.
+    had_video: bool,
+    /// Music without a picture goes through UxPlay.
+    music: bool,
+    /// When the picture stopped, and when a phone last asked to connect.
+    stopped: Option<std::time::Instant>,
+    asked: Option<std::time::Instant>,
+}
+
+impl Session {
+    const fn new() -> Self {
+        Session { connections: 0, video: false, had_video: false, music: false, stopped: None, asked: None }
+    }
+
+    /// Takes in one line, in small letters.
+    fn follow(&mut self, line: &str) {
+        let now = std::time::Instant::now();
+        if let Some(n) = line.split("open connections:").nth(1).and_then(|n| n.trim().parse().ok()) {
+            self.connections = n;
+        }
+        if parse_video_size_line(line).is_some() {
+            (self.video, self.had_video, self.music, self.stopped) = (true, true, false, None);
+        } else if self.video && (is_stream_stop_marker(line) || self.connections == 0) {
+            (self.video, self.stopped, self.asked) = (false, Some(now), None);
+        }
+        if line.contains("usingscreen=0") {
+            self.music = true;
+        } else if line.contains("connection request") {
+            self.asked = Some(now);
+        }
+    }
+
+    /// The picture has stopped for good and nobody else needs this UxPlay, so
+    /// it can be started again for the next phone.
+    fn is_over(&self) -> bool {
+        let Some(stopped) = self.stopped else { return false };
+        let next_one = self.asked.is_some_and(|at| at.elapsed() < Duration::from_secs(15));
+        // An iPhone can keep a connection for a minute after its last picture.
+        let left = self.connections == 0 || (!self.music && stopped.elapsed() > Duration::from_secs(3));
+        self.had_video && !self.video && !next_one && left
+    }
+}
+
+static SESSION: Mutex<Session> = Mutex::new(Session::new());
+/// `after_picture` is already waiting for the end of the session.
+static ENDING: AtomicBool = AtomicBool::new(false);
+/// UxPlay is being started again between two sessions.
+static RENEWING: AtomicBool = AtomicBool::new(false);
+
+/// After each mirroring session UxPlay is started again. It leaves the video
+/// connection half open and, if the phone left without a goodbye, its video
+/// window too, and the next phone then gets sound but no picture. The entry
+/// that phones see stays meanwhile, see `announce.rs`.
+fn after_picture(app: &AppHandle) {
+    if ENDING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let app = app.clone();
+    let generation = GENERATION.load(Ordering::SeqCst);
+    std::thread::spawn(move || {
+        let mut away = false;
+        loop {
+            let session = *SESSION.lock().unwrap();
+            let ours = STATE.lock().unwrap().airplay_rx.as_ref().is_some_and(|rx| rx.generation == generation);
+            let Some(stopped) = session.stopped.filter(|_| ours) else {
+                if ours && away {
+                    #[cfg(windows)]
+                    crate::embed::bring_picture_back(&app);
+                }
+                break;
+            };
+            if session.is_over() {
+                renew(&app);
+                break;
+            }
+            if !away && stopped.elapsed() > Duration::from_millis(1200) {
+                away = true;
+                #[cfg(windows)]
+                crate::embed::put_picture_away(&app);
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        ENDING.store(false, Ordering::SeqCst);
+    });
+}
+
+/// Starts UxPlay again while the entry that phones see stays.
+fn renew(app: &AppHandle) {
+    RENEWING.store(true, Ordering::SeqCst);
+    stop_airplay_receiver(app);
+    let started = start_airplay_receiver(app);
+    RENEWING.store(false, Ordering::SeqCst);
+    if started.is_err() {
+        #[cfg(windows)]
+        crate::announce::clear();
+    }
+}
+
+/// The PC's volume, 0 to 100, that this UxPlay tells a phone to start at.
+static START_VOLUME: Mutex<f32> = Mutex::new(100.0);
+
+/// The PC's volume is `now`, told twice a second. UxPlay takes the volume that
+/// phones start at only when it is started, so it is started again once that is
+/// out of date, but not while the volume still moves or a phone is connected.
+pub fn keep_start_volume(app: &AppHandle, now: f32) {
+    static BEFORE: Mutex<f32> = Mutex::new(-1.0);
+    let before = std::mem::replace(&mut *BEFORE.lock().unwrap(), now);
+    let told = *START_VOLUME.lock().unwrap();
+    if (now - before).abs() >= 0.5 || (now - told).abs() < 0.5 {
+        return;
+    }
+    let idle = || {
+        let session = *SESSION.lock().unwrap();
+        session.connections == 0 && session.stopped.is_none() && LAST_STATE.lock().unwrap().0 != "starting"
+    };
+    if !is_airplay_receiver_running() || !idle() || ENDING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    if idle() {
+        renew(app);
+    }
+    ENDING.store(false, Ordering::SeqCst);
 }
 
 pub fn parse_uxplay_volume_line(line: &str) -> Option<f32> {
@@ -774,6 +944,11 @@ pub fn video_size() -> Option<(u32, u32)> {
 }
 
 fn handle_log_line(app: &AppHandle, line: &str) {
+    if let Some(entry) = crate::announce::parse(line) {
+        #[cfg(windows)]
+        crate::announce::announce(entry);
+        return;
+    }
     let l = line.to_lowercase();
     if let Some((w, h)) = parse_video_size_line(&l) {
         *VIDEO_SIZE.lock().unwrap() = Some((w, h));
@@ -782,27 +957,54 @@ fn handle_log_line(app: &AppHandle, line: &str) {
     if l.contains("initialized server socket") {
         emit_status(app, "ready", "");
     } else if l.contains("connection request") {
-        crate::audio::reset_iphone_volume_session();
+        crate::audio::phone_connected(*START_VOLUME.lock().unwrap());
         emit_status(app, "connecting", "");
         // Also tell the window watcher a mirror handshake is in flight,
         // so it polls for the engine's video window at the fast cadence
         // instead of its slow idle one (see embed::set_seeking).
         crate::embed::set_seeking(true);
-    } else if l.contains("start audio connection") {
-        crate::audio::reset_iphone_volume_session();
+    } else if l.contains("handling request get_parameter") {
+        // UxPlay always answers with the volume it was started with.
+        crate::audio::phone_asked_volume_again();
     }
     if let Some(db) = parse_uxplay_volume_line(&l) {
-        crate::audio::apply_iphone_volume_db(app, db);
+        crate::audio::apply_iphone_volume_db(app, db, crate::audio::PhoneSound::Mirroring);
     }
-    if is_stream_stop_marker(&l) {
-        crate::embed::note_stream_stop(app.clone());
+    let picture_stopped = {
+        let mut session = SESSION.lock().unwrap();
+        session.follow(&l);
+        session.stopped.is_some()
+    };
+    if picture_stopped {
+        after_picture(app);
     }
     crate::nowplaying::on_log_line(app, line);
     crate::dacp::on_log_line(app, line);
     crate::discovery::on_log_line(app, line);
 }
 
-fn spawn_stdout_reader(app: AppHandle, pipe: ChildStdout) -> JoinHandle<()> {
+/// Reads up to the end of a line. UxPlay 1.73 ends the lines that tell how far
+/// a song has come with a carriage return only, so that counts as an end too.
+fn read_log_line(reader: &mut impl BufRead, buf: &mut Vec<u8>) -> std::io::Result<usize> {
+    let mut total = 0;
+    loop {
+        let part = match reader.fill_buf() {
+            Ok(part) => part,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        let end = part.iter().position(|b| matches!(b, b'\n' | b'\r'));
+        let used = end.map_or(part.len(), |i| i + 1);
+        buf.extend_from_slice(&part[..used]);
+        reader.consume(used);
+        total += used;
+        if end.is_some() || used == 0 {
+            return Ok(total);
+        }
+    }
+}
+
+fn spawn_stdout_reader(app: AppHandle, pipe: std::fs::File) -> JoinHandle<()> {
     std::thread::Builder::new()
         .name("airplay-stdout".to_string())
         .spawn(move || {
@@ -810,19 +1012,21 @@ fn spawn_stdout_reader(app: AppHandle, pipe: ChildStdout) -> JoinHandle<()> {
             let mut buf = Vec::new();
             loop {
                 buf.clear();
-                match reader.read_until(b'\n', &mut buf) {
+                match read_log_line(&mut reader, &mut buf) {
                     Ok(0) | Err(_) => break, // EOF or unreadable pipe
                     Ok(_) => {}
                 }
                 let raw_line = String::from_utf8_lossy(&buf);
                 let line = raw_line.trim_end();
-                handle_log_line(&app, line);
+                if !line.is_empty() {
+                    handle_log_line(&app, line);
+                }
             }
         })
         .expect("failed to spawn stdout reader thread")
 }
 
-fn spawn_stderr_reader(app: AppHandle, pipe: ChildStderr) -> JoinHandle<Vec<String>> {
+fn spawn_stderr_reader(app: AppHandle, pipe: std::fs::File) -> JoinHandle<Vec<String>> {
     std::thread::Builder::new()
         .name("airplay-stderr".to_string())
         .spawn(move || {
@@ -831,7 +1035,7 @@ fn spawn_stderr_reader(app: AppHandle, pipe: ChildStderr) -> JoinHandle<Vec<Stri
             let mut ring = VecDeque::with_capacity(30);
             loop {
                 buf.clear();
-                match reader.read_until(b'\n', &mut buf) {
+                match read_log_line(&mut reader, &mut buf) {
                     Ok(0) | Err(_) => break, // EOF or unreadable pipe
                     Ok(_) => {}
                 }
@@ -884,10 +1088,11 @@ pub fn format_exit_diagnostics(exit_code: Option<i32>, stderr_lines: &[String]) 
 fn spawn_supervisor(
     app: AppHandle,
     generation: u64,
-    child: Arc<Mutex<Child>>,
+    child: Arc<Mutex<crate::uxplay::Engine>>,
     stdout_handle: JoinHandle<()>,
     stderr_handle: JoinHandle<Vec<String>>,
     intentional_stop: Arc<AtomicBool>,
+    bonjour_missing: bool,
 ) -> JoinHandle<()> {
     std::thread::Builder::new()
         .name("airplay-supervisor".to_string())
@@ -897,8 +1102,8 @@ fn spawn_supervisor(
             let stderr_lines = stderr_handle.join().unwrap_or_default();
 
             // Feature 1: Reap child and inspect ExitStatus
-            let exit_status = {
-                if let Ok(mut c) = child.lock() {
+            let exit_code = {
+                if let Ok(c) = child.lock() {
                     c.wait().ok()
                 } else {
                     None
@@ -919,10 +1124,30 @@ fn spawn_supervisor(
             }
 
             let was_intentional = intentional_stop.load(Ordering::SeqCst);
-            if was_intentional {
+            let renewing = was_intentional && RENEWING.load(Ordering::SeqCst);
+            #[cfg(windows)]
+            if !renewing {
+                crate::announce::clear();
+            }
+            // It gives up with code 0 too, so an end before it was ready is
+            // no ordinary one.
+            let never_ready = matches!(LAST_STATE.lock().unwrap().0.as_str(), "starting" | "asking");
+            let ended_early = !was_intentional && exit_code == Some(0) && never_ready;
+            // Version 2 ends itself after it has installed Bonjour.
+            let start_again = ended_early && bonjour_missing && crate::uxplay::bonjour_installed();
+            if start_again {
+                emit_status(&app, "starting", "");
+            } else if ended_early {
+                emit_status(&app, "error", if crate::uxplay::bonjour_installed() {
+                    "UxPlay ended before it was ready."
+                } else {
+                    "UxPlay needs Bonjour, which isn't installed. Try again and answer Yes when UxPlay asks."
+                });
+            } else if renewing {
+                emit_status(&app, "starting", "");
+            } else if was_intentional {
                 emit_status(&app, "stopped", "");
             } else {
-                let exit_code = exit_status.and_then(|s| s.code());
                 let (is_abnormal, detail) = format_exit_diagnostics(exit_code, &stderr_lines);
 
                 if is_abnormal {
@@ -942,11 +1167,19 @@ fn spawn_supervisor(
                 }
             }
 
-            crate::nowplaying::on_engine_stop(&app);
+            // the song on show may be one that Mirr itself receives
+            if !renewing || SESSION.lock().unwrap().music {
+                crate::nowplaying::on_engine_stop(&app);
+            }
             crate::dacp::on_engine_stop(&app);
-            crate::discovery::note_client_disconnected();
-            crate::discovery::emit_devices();
+            if !renewing || SESSION.lock().unwrap().music {
+                crate::discovery::note_client_disconnected();
+                crate::discovery::emit_devices();
+            }
             clean_export_files();
+            if start_again {
+                let _ = start_airplay_receiver(&app);
+            }
         })
         .expect("failed to spawn airplay supervisor thread")
 }
@@ -963,7 +1196,7 @@ pub fn stop_airplay_receiver(app: &AppHandle) {
     };
     if let Some(rx) = taken {
         rx.intentional_stop.store(true, Ordering::SeqCst);
-        if let Ok(mut child) = rx.child.lock() {
+        if let Ok(child) = rx.child.lock() {
             let _ = child.kill();
         }
         if let Some(sup) = rx.supervisor {
@@ -1010,7 +1243,7 @@ pub fn shutdown_all() {
     };
     if let Some(rx) = taken_airplay {
         rx.intentional_stop.store(true, Ordering::SeqCst);
-        if let Ok(mut c) = rx.child.lock() {
+        if let Ok(c) = rx.child.lock() {
             let _ = c.kill();
         }
         if let Some(sup) = rx.supervisor {
@@ -1036,7 +1269,65 @@ pub fn shutdown_all() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn session(lines: &[&str]) -> Session {
+        let mut s = Session::new();
+        lines.iter().for_each(|l| s.follow(l));
+        s
+    }
+
+    const PICTURE: [&str; 3] =
+        ["open connections: 1", "connection request from phone", "begin video stream wxh = 888x1920; source 888x1920"];
+    const VIDEO_CLOSED: &str = "raop_rtp_mirror tcp socket was closed by client (recv returned 0); got 0 bytes";
+
+    #[test]
+    fn a_session_is_over_when_the_phone_has_left() {
+        assert!(!session(&["open connections: 1", "open connections: 0"]).is_over(), "there was no picture");
+        assert!(!session(&PICTURE).is_over());
+        let mut s = session(&PICTURE);
+        s.follow("connection closed for socket 12");
+        assert!(s.video, "a phone has more than one connection");
+        s.follow(VIDEO_CLOSED);
+        assert!(!s.video && !s.is_over(), "it may go on in a moment");
+        s.follow("open connections: 0");
+        assert!(s.is_over());
+        let mut s = session(&PICTURE);
+        s.follow("open connections: 0");
+        assert!(s.is_over(), "gone without a word");
+    }
+
+    #[test]
+    fn a_phone_that_stays_connected_is_not_thrown_out_too_soon() {
+        let long_ago = std::time::Instant::now().checked_sub(Duration::from_secs(4));
+        let mut s = session(&PICTURE);
+        s.follow(VIDEO_CLOSED);
+        s.stopped = long_ago;
+        assert!(s.is_over(), "only the connection is left");
+        s.follow("ct=2 spf=352 usingscreen=0 ismedia=1");
+        assert!(!s.is_over(), "music goes on without the picture");
+        let mut s = session(&PICTURE);
+        s.follow(VIDEO_CLOSED);
+        s.stopped = long_ago;
+        s.follow("connection request from phone");
+        assert!(!s.is_over(), "the next phone is connecting");
+        s.follow(PICTURE[2]);
+        assert!(s.video && s.stopped.is_none());
+    }
     use std::path::Path;
+
+    #[test]
+    fn test_log_lines_end_at_a_carriage_return_too() {
+        let mut from: &[u8] = b"audio progress 0:01\raudio progress 0:02\rvolume: -3.0\r\nlast";
+        let mut lines = Vec::new();
+        loop {
+            let mut buf = Vec::new();
+            if read_log_line(&mut from, &mut buf).unwrap() == 0 {
+                break;
+            }
+            lines.push(String::from_utf8(buf).unwrap().trim_end().to_string());
+        }
+        assert_eq!(lines, ["audio progress 0:01", "audio progress 0:02", "volume: -3.0", "", "last"]);
+    }
 
     #[test]
     fn test_parse_video_size_line() {
@@ -1064,18 +1355,17 @@ mod tests {
     }
 
     #[test]
-    fn test_uxplay_cmd_vsync_enabled_syntax() {
+    fn test_uxplay_cmd_never_syncs_the_picture_to_the_clock() {
         let mut cfg = EngineConfig::default();
         cfg.vsync = true;
         let cmd = build_uxplay_cmd(Path::new("uxplay.exe"), &cfg, false, false);
         let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
 
         let vsync_pos = args.iter().position(|a| a == "-vsync");
-        assert!(vsync_pos.is_some(), "Args must contain -vsync flag");
+        assert!(vsync_pos.is_some(), "UxPlay syncs unless it is told not to");
 
         let next_arg = vsync_pos.and_then(|idx| args.get(idx + 1));
-        assert_ne!(next_arg, Some(&"yes".to_string()), "UxPlay does not accept -vsync yes");
-        assert_ne!(next_arg, Some(&"no".to_string()), "When vsync is enabled, -vsync must not be followed by no");
+        assert_eq!(next_arg, Some(&"no".to_string()), "a saved vsync must not bring back the frozen first picture");
     }
 
     #[test]

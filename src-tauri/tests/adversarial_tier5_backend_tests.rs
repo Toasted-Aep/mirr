@@ -509,38 +509,30 @@ pub mod audio_adversarial {
     fn test_adv_t5_audio_04_iphone_volume_tracker_extreme_floats() {
         let mut tracker = IphoneVolumeTracker::default();
 
-        // Initial handshake returns None (suppressed)
-        assert_eq!(tracker.compute_next_volume(-15.0, 50.0, 5), None);
+        // The first volume of a session is taken over
+        assert_eq!(tracker.next_volume(-15.0), Some((50.0, false)));
 
-        // NaN float input rejected cleanly
-        assert_eq!(tracker.compute_next_volume(f32::NAN, 50.0, 5), None);
-
-        // Infinity floats rejected cleanly
-        assert_eq!(tracker.compute_next_volume(f32::INFINITY, 50.0, 5), None);
-        assert_eq!(tracker.compute_next_volume(f32::NEG_INFINITY, 50.0, 5), None);
+        // NaN and infinity are rejected cleanly
+        for db in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(tracker.next_volume(db), None);
+        }
     }
 
     #[test]
     fn test_adv_t5_audio_05_iphone_volume_tracker_delta_boundaries_and_repetition() {
         let mut tracker = IphoneVolumeTracker::default();
-        tracker.compute_next_volume(-15.0, 50.0, 5); // initialize at -15.0 dB
+        tracker.next_volume(-15.0);
 
         // Delta <= 0.05 is suppressed (jitter filter)
-        assert_eq!(tracker.compute_next_volume(-14.96, 50.0, 5), None);
-        assert_eq!(tracker.compute_next_volume(-15.04, 50.0, 5), None);
+        assert_eq!(tracker.next_volume(-14.96), None);
+        assert_eq!(tracker.next_volume(-15.04), None);
+        assert!(tracker.next_volume(-14.90).is_some_and(|(pct, louder)| louder && pct > 50.0));
 
-        // Delta > 0.05 advances volume up
-        assert_eq!(tracker.compute_next_volume(-14.90, 50.0, 5), Some(55.0));
-
-        // Repeated press at max (0.0 dB) continues stepping up
-        tracker.compute_next_volume(0.0, 80.0, 5);
-        assert_eq!(tracker.compute_next_volume(0.0, 80.0, 5), Some(85.0));
-        assert_eq!(tracker.compute_next_volume(0.0, 98.0, 5), Some(100.0)); // Clamped at 100
-
-        // Repeated press at min (-144.0 dB) continues stepping down
-        tracker.compute_next_volume(-144.0, 20.0, 5);
-        assert_eq!(tracker.compute_next_volume(-144.0, 20.0, 5), Some(15.0));
-        assert_eq!(tracker.compute_next_volume(-144.0, 2.0, 5), Some(0.0)); // Clamped at 0
+        // Beyond either end is the end, and a repeat there changes nothing
+        assert_eq!(tracker.next_volume(3.0), Some((100.0, true)));
+        assert_eq!(tracker.next_volume(3.0), None);
+        assert_eq!(tracker.next_volume(-144.0), Some((0.0, false)));
+        assert_eq!(tracker.next_volume(-144.0), None);
     }
 
     #[test]

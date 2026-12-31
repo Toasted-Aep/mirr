@@ -55,3 +55,6 @@ queue over a MediaRemote session. How that session is opened was learned from
 the MediaRemote relay in shairport-sync's development branch, and the message
 and field numbers from the protocol definitions in
 [pyatv](https://github.com/postlund/pyatv) (both MIT); no code was copied.
+
+`set_start_volume` (`lib`, `session`) lets the host say what volume a sender
+starts at. As published, a sender is always told full volume.

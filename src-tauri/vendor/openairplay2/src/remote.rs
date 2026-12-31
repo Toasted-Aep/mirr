@@ -6,8 +6,8 @@
 //! `POST /command` with a binary plist naming one of MediaRemote's commands
 //! by number.
 //!
-//! Commands are typed all the way to the plist, so no caller-supplied text
-//! can reach the wire.
+//! Commands are typed all the way to the plist. The only text among them is
+//! the identifier of a queue entry, which came from the sender itself.
 
 use std::io;
 use std::sync::{Arc, Mutex};
@@ -29,7 +29,7 @@ const ANSWER_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_MESSAGE: usize = 256 * 1024;
 
 /// What the sender's player can be asked to do.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub enum RemoteCommand {
     /// Resume playback.
     Play,
@@ -41,22 +41,40 @@ pub enum RemoteCommand {
     PreviousTrack,
     /// Continue from this position in the current track.
     SeekTo(Duration),
+    /// Go straight to an entry of the player's queue, by its
+    /// [`QueueItem::id`](crate::QueueItem::id).
+    PlayQueued(String),
+}
+
+impl std::fmt::Debug for RemoteCommand {
+    /// For logs: a queue entry's identifier stays out of them.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RemoteCommand::Play => f.write_str("Play"),
+            RemoteCommand::Pause => f.write_str("Pause"),
+            RemoteCommand::NextTrack => f.write_str("NextTrack"),
+            RemoteCommand::PreviousTrack => f.write_str("PreviousTrack"),
+            RemoteCommand::SeekTo(position) => write!(f, "SeekTo({position:?})"),
+            RemoteCommand::PlayQueued(_) => f.write_str("PlayQueued"),
+        }
+    }
 }
 
 impl RemoteCommand {
     /// MediaRemote's number for the command, as also listed in
     /// [`Event::SupportedCommands`].
-    pub const fn number(self) -> u32 {
+    pub const fn number(&self) -> u32 {
         match self {
             RemoteCommand::Play => 0,
             RemoteCommand::Pause => 1,
             RemoteCommand::NextTrack => 4,
             RemoteCommand::PreviousTrack => 5,
             RemoteCommand::SeekTo(_) => 24,
+            RemoteCommand::PlayQueued(_) => 131,
         }
     }
 
-    fn body(self, group: Option<&str>) -> Vec<u8> {
+    fn body(&self, group: Option<&str>) -> Vec<u8> {
         let mut params = Dictionary::new();
         if let Some(group) = group {
             params.insert(
@@ -68,6 +86,12 @@ impl RemoteCommand {
             params.insert(
                 "kMRMediaRemoteOptionPlaybackPosition".into(),
                 Value::Real(position.as_secs_f64()),
+            );
+        }
+        if let RemoteCommand::PlayQueued(id) = self {
+            params.insert(
+                "kMRMediaRemoteOptionContentItemID".into(),
+                id.as_str().into(),
             );
         }
         let mut dict = Dictionary::new();

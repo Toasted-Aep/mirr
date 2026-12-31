@@ -13,7 +13,7 @@
 use mdns_sd::{ServiceDaemon, ServiceEvent};
 use once_cell::sync::{Lazy, OnceCell};
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
 #[derive(Clone, Serialize, Debug, PartialEq)]
@@ -386,22 +386,71 @@ pub fn raop_targets() -> Vec<Target> {
 
 fn is_self_broadcast(name: &str) -> bool {
     let cfg_name = crate::engines::get_config().broadcast_name;
-    name.eq_ignore_ascii_case("Mirr")
-        || name.eq_ignore_ascii_case("Mirr Audio")
-        || name.eq_ignore_ascii_case("Mirr (Dolby Atmos)")
-        || name.eq_ignore_ascii_case("Mirr Spatial Audio")
-        || name.eq_ignore_ascii_case(&cfg_name)
-        || name.eq_ignore_ascii_case(&format!("{cfg_name} Audio"))
-        || name.eq_ignore_ascii_case(&format!("{cfg_name} (Dolby Atmos)"))
-        || name.eq_ignore_ascii_case(&format!("{cfg_name} Spatial Audio"))
+    let own = announced_names("Mirr").into_iter().chain(announced_names(&cfg_name));
+    own.into_iter().any(|n| name.eq_ignore_ascii_case(&n))
 }
 
-/// Begin browsing. Spawns background threads that live for the app's lifetime.
-pub fn start() -> anyhow::Result<()> {
-    let mdns = ServiceDaemon::new()?;
-    let _ = DAEMON.set(mdns.clone());
+/// The names of other devices' AirPlay receivers, in small letters.
+static OTHERS: Lazy<Mutex<HashSet<String>>> = Lazy::new(|| Mutex::new(HashSet::new()));
+/// The device IDs that this PC's receivers announce: UxPlay takes a network
+/// card's number, Mirr's own receiver has one of its own.
+static OWN_IDS: Lazy<Mutex<HashSet<String>>> = Lazy::new(|| Mutex::new(HashSet::new()));
 
-    // 1. AirPlay screen / video receivers
+pub fn own_id(id: &str) {
+    OWN_IDS.lock().unwrap().insert(id.to_lowercase());
+}
+
+/// Remember an AirPlay receiver's name, if it isn't one of this PC's.
+fn note_receiver(name: &str, info: &mdns_sd::ServiceInfo) {
+    let adapters = crate::network::adapters();
+    // Windows can give a card another number in every network, so earlier ones count too
+    for mac in adapters.iter().filter_map(|a| a.mac) {
+        own_id(&mac.map(|b| format!("{b:02x}")).join(":"));
+    }
+    let id = info.get_property_val_str("deviceid").unwrap_or_default().to_lowercase();
+    let here = info.get_addresses().iter().any(|ip| adapters.iter().flat_map(|a| &a.ipv4).any(|own| ip == own));
+    let mut others = OTHERS.lock().unwrap();
+    if here || OWN_IDS.lock().unwrap().contains(&id) {
+        others.remove(&name.to_lowercase());
+    } else {
+        others.insert(name.to_lowercase());
+    }
+}
+
+/// The names under which phones see a Mirr called `name`.
+fn announced_names(name: &str) -> [String; 4] {
+    [name.to_string(), format!("{name} Audio"), format!("{name} (Dolby Atmos)"), format!("{name} Spatial Audio")]
+}
+
+/// Another device on this network already goes by that name.
+pub fn name_taken(name: &str) -> bool {
+    let others = OTHERS.lock().unwrap();
+    announced_names(name).iter().any(|n| others.contains(&n.to_lowercase()))
+}
+
+/// Before the first announcement: give the other devices a moment to answer.
+pub fn wait_for_names(name: &str) {
+    let Some(end) = STARTED.get().map(|at| *at + std::time::Duration::from_millis(1500)) else { return };
+    while std::time::Instant::now() < end && !name_taken(name) {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+static STARTED: OnceCell<std::time::Instant> = OnceCell::new();
+
+/// This PC is in another network, or has another address in it.
+pub fn network_changed() {
+    let Some(mdns) = DAEMON.get() else { return };
+    // The library looks at the networks only every 30 seconds, and a network
+    // that was gone for less than that stays deaf. Off and on starts it afresh.
+    let _ = mdns.disable_interface(mdns_sd::IfKind::IPv4);
+    let _ = mdns.enable_interface(mdns_sd::IfKind::IPv4);
+    OTHERS.lock().unwrap().clear();
+    browse_airplay(mdns);
+}
+
+/// Look for AirPlay receivers. A second call takes over from the first.
+fn browse_airplay(mdns: &ServiceDaemon) {
     match mdns.browse("_airplay._tcp.local.") {
         Ok(ap_rx) => {
             std::thread::spawn(move || {
@@ -409,6 +458,7 @@ pub fn start() -> anyhow::Result<()> {
                     match event {
                         ServiceEvent::ServiceResolved(info) => {
                             let name = clean_name(info.get_fullname());
+                            note_receiver(&name, &info);
                             if is_self_broadcast(&name) {
                                 continue;
                             }
@@ -429,6 +479,7 @@ pub fn start() -> anyhow::Result<()> {
                         }
                         ServiceEvent::ServiceRemoved(_, fullname) => {
                             let raw = clean_name(&fullname);
+                            OTHERS.lock().unwrap().remove(&raw.to_lowercase());
                             let mut map = AIRPLAY.lock().unwrap();
                             let mut found = false;
                             if let Some(d) = map.get_mut(&raw) {
@@ -450,6 +501,16 @@ pub fn start() -> anyhow::Result<()> {
         }
         Err(e) => eprintln!("[discovery] failed to browse _airplay: {e}"),
     }
+}
+
+/// Begin browsing. Spawns background threads that live for the app's lifetime.
+pub fn start() -> anyhow::Result<()> {
+    let mdns = ServiceDaemon::new()?;
+    let _ = DAEMON.set(mdns.clone());
+    let _ = STARTED.set(std::time::Instant::now());
+
+    // 1. AirPlay screen / video receivers
+    browse_airplay(&mdns);
 
     // 2. Apple Continuity / Companion-Link (all iPhones, iPads, Macs advertise this)
     match mdns.browse("_companion-link._tcp.local.") {
@@ -1109,6 +1170,27 @@ mod tests {
         assert_eq!(friendly_model("AudioAccessory6,1"), "HomePod (2nd gen) · Spatial Audio");
         assert_eq!(friendly_model("AppleTV11,1"), "Apple TV 4K · Dolby Atmos");
         assert_eq!(friendly_model("CustomDevice"), "CustomDevice");
+    }
+
+    #[test]
+    fn notices_a_device_with_the_same_name() {
+        let seen = |name: &str, id: &str, ip: &str| {
+            let props = HashMap::from([("deviceid".to_string(), id.to_string())]);
+            let info = mdns_sd::ServiceInfo::new("_airplay._tcp.local.", name, "other.local.", ip, 7000, Some(props)).unwrap();
+            note_receiver(&clean_name(info.get_fullname()), &info);
+        };
+        // our own two receivers, however they are seen
+        own_id("02:AA:BB:CC:DD:EE");
+        seen("Clash Audio", "02:aa:bb:cc:dd:ee", "192.0.2.1");
+        if let Some(ip) = crate::network::main_address() {
+            seen("Clash", "11:22:33:44:55:66", &ip.to_string());
+        }
+        assert!(!name_taken("Clash"));
+        // another PC's
+        seen("Clash (2)", "11:22:33:44:55:66", "192.0.2.2");
+        assert!(!name_taken("Clash"), "that is another name");
+        seen("clash Spatial Audio", "11:22:33:44:55:66", "192.0.2.2");
+        assert!(name_taken("Clash"));
     }
 
     #[test]

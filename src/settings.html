@@ -5,28 +5,34 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <meta name="color-scheme" content="light dark">
 <title>Mirr settings</title>
+<link rel="stylesheet" href="glass/liquid-glass.css">
 <link rel="stylesheet" href="styles.css">
 </head>
 <body class="settings">
+<!-- waves going out from this PC, in the colour Windows uses; the glass bends them -->
+<svg class="sky" viewBox="0 0 440 600" preserveAspectRatio="xMaxYMax slice" aria-hidden="true"><g>
+  <circle cx="400" cy="560" r="640"/><circle cx="400" cy="560" r="540"/><circle cx="400" cy="560" r="440"/><circle cx="400" cy="560" r="340"/><circle cx="400" cy="560" r="240"/><circle cx="400" cy="560" r="140"/><circle cx="400" cy="560" r="52"/>
+</g></svg>
 <form id="form">
+  <div class="plate lg">
   <div class="row"><label for="broadcastName">Name on your phone</label><input id="broadcastName" type="text" maxlength="32" autocomplete="off" spellcheck="false"></div>
-  <div class="row"><label for="picture">Picture</label><select id="picture"><option value="low">Low delay</option><option value="smooth">Smooth video</option><option value="saver">Battery saver</option></select></div>
+  <div class="row"><label for="picture">Picture</label><select id="picture"><option value="low">Low delay</option><option value="saver">Battery saver</option></select></div>
   <div class="row"><label for="audioOutputDevice">Sound comes from</label><select id="audioOutputDevice"><option value="default">Windows default</option></select></div>
-  <div class="row"><label for="alwaysOnTopMirror">Keep on top while mirroring</label><input id="alwaysOnTopMirror" type="checkbox" role="switch"></div>
-  <div class="row"><label for="autoTheater">Start in full screen</label><input id="autoTheater" type="checkbox" role="switch"></div>
-  <div class="row"><label for="showTransportControls">Show play and skip buttons</label><input id="showTransportControls" type="checkbox" role="switch"></div>
-  <div class="row"><label for="iphoneVolumeStep">iPhone volume button step, in %</label><input id="iphoneVolumeStep" type="number" min="1" max="50" step="1"></div>
+  <div class="row"><label for="alwaysOnTopMirror">Keep on top while mirroring</label><span class="lg-switch"><input id="alwaysOnTopMirror" type="checkbox" role="switch"></span></div>
+  <div class="row"><label for="autoTheater">Start in full screen</label><span class="lg-switch"><input id="autoTheater" type="checkbox" role="switch"></span></div>
+  <div class="row"><label for="showTransportControls">Show play and skip buttons</label><span class="lg-switch"><input id="showTransportControls" type="checkbox" role="switch"></span></div>
   <div class="row"><label for="closeAction">Closing the window</label><select id="closeAction"><option value="tray">Hides it by the clock</option><option value="minimize">Minimises it</option><option value="quit">Quits Mirr</option></select></div>
-  <details>
-    <summary>Connection and sound</summary>
+  </div>
+  <div class="plate lg" id="more"><details id="moreRows">
+    <summary id="moreHead">Connection and sound<svg aria-hidden="true" viewBox="0 0 16 16"><path d="m4 6 4 4 4-4"/></svg></summary>
     <div class="row"><label for="receiverMode">Receive</label><select id="receiverMode"><option value="dual">Screen and music</option><option value="airplay1">Screen only</option><option value="airplay2">Music only</option></select></div>
-    <div class="row"><label for="autoSwitchAudioOutput">Follow Windows when the sound output changes</label><input id="autoSwitchAudioOutput" type="checkbox" role="switch"></div>
-    <div class="row"><label for="preferDolbyAtmos">Prefer Dolby Atmos</label><input id="preferDolbyAtmos" type="checkbox" role="switch"></div>
+    <div class="row"><label for="autoSwitchAudioOutput">Follow Windows when the sound output changes</label><span class="lg-switch"><input id="autoSwitchAudioOutput" type="checkbox" role="switch"></span></div>
     <div class="row"><span>This PC's address <small id="address">Looking it up</small></span><button id="copyAddress" type="button">Copy</button></div>
     <div class="row"><span>Phone can't find or join Mirr? <small>This disconnects any phone that is mirroring.</small></span><button id="restart" type="button">Restart</button></div>
-  </details>
-  <p class="foot" id="foot" role="status">Changing the name, picture or sound output reconnects your phone.</p>
+  </details></div>
+  <div class="plate foot lg" id="footPlate"><p id="foot" role="status">Changing the name, picture or sound output reconnects your phone.</p></div>
 </form>
+<script src="glass/liquid-glass.js"></script>
 <script src="common.js"></script>
 <script src="settings.js"></script>
 </body>

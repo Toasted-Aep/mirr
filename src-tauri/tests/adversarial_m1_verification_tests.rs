@@ -137,7 +137,7 @@ fn test_adv_m1_04_verify_engines_rs_state_lock_held_scopes() {
     // is never held across resolve_uxplay, cmd.spawn, or thread joins.
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let engines_rs = manifest_dir.join("src/engines.rs");
-    let content = fs::read_to_string(&engines_rs).expect("read engines.rs");
+    let content = fs::read_to_string(&engines_rs).expect("read engines.rs").replace("\r\n", "\n");
 
     // Check start_airplay_receiver
     let start_pos = content.find("pub fn start_airplay_receiver").expect("find start_airplay_receiver");

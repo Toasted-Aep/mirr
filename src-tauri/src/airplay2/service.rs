@@ -23,11 +23,13 @@ use crate::airplay2::sink::WasapiSink;
 
 static RUNNING: AtomicBool = AtomicBool::new(false);
 static LISTENER_ACTIVE: AtomicBool = AtomicBool::new(false);
-static SERVICE_INFO: Mutex<Option<ServiceInfo>> = Mutex::new(None);
+static ANNOUNCED: Mutex<Option<Announced>> = Mutex::new(None);
 static SHUTDOWN_TX: Mutex<Option<tokio::sync::oneshot::Sender<()>>> = Mutex::new(None);
 static DEDICATED_DAEMON: Mutex<Option<mdns_sd::ServiceDaemon>> = Mutex::new(None);
 static SHUTDOWN_NOTIFY: Lazy<Arc<tokio::sync::Notify>> = Lazy::new(|| Arc::new(tokio::sync::Notify::new()));
 static START_LOCK: Mutex<()> = Mutex::new(());
+/// Counts the starts, so that a receiver that ends late knows it was replaced.
+static RUN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// The phone's player, while an AirPlay 2 session lets Mirr control it.
 static REMOTE: Mutex<Option<RemoteControl>> = Mutex::new(None);
@@ -48,8 +50,8 @@ pub fn remote_state() -> serde_json::Value {
     })
 }
 
-/// Snapshot, and the payload of `airplay2://upnext`: [{ title, artist, cover }],
-/// soonest first. The cover is an image address the page can show, or null.
+/// Snapshot, and the payload of `airplay2://upnext`: [{ id, title, artist, cover }],
+/// soonest first. The id is the phone's own name for that place in its queue. The cover is an image address the page can show, or null.
 pub fn up_next() -> serde_json::Value {
     let songs = UP_NEXT.lock().unwrap();
     songs
@@ -67,7 +69,7 @@ pub fn up_next() -> serde_json::Value {
             } else {
                 Some(song.cover.url.clone()).filter(|url| !url.is_empty())
             };
-            json!({ "title": song.title, "artist": song.artist, "cover": cover })
+            json!({ "id": song.id, "title": song.title, "artist": song.artist, "cover": cover })
         })
         .collect()
 }
@@ -85,15 +87,71 @@ fn set_up_next(app: &AppHandle, songs: Vec<openairplay2::QueueItem>) {
 /// Announce this receiver again. A phone tells it about its queue only while
 /// it says that other devices' remotes can reach the phone through it, which
 /// is so while music plays here.
-fn announce(playing: Option<&ServiceInfo>) {
-    let service = SERVICE_INFO.lock().unwrap();
-    let Some(idle) = service.as_ref() else {
+fn announce(playing: bool) {
+    let mut announced = ANNOUNCED.lock().unwrap();
+    let Some(service) = announced.as_mut() else {
         return; // stopped, and no longer announced
     };
+    service.playing = playing;
+    if std::env::var_os("MIRR_OFFLINE").is_some() {
+        return; // only tried out, see `lib.rs`
+    }
     let daemon = crate::discovery::shared_daemon().or(DEDICATED_DAEMON.lock().unwrap().clone());
     if let Some(daemon) = daemon {
-        let _ = daemon.register(playing.unwrap_or(idle).clone());
+        if let Err(e) = service.info().and_then(|info| Ok(daemon.register(info)?)) {
+            eprintln!("[airplay2::service] mDNS register failed: {e}");
+        }
     }
+}
+
+/// This PC has other addresses now: tell the phones, under the same name.
+pub fn network_changed() {
+    let playing = ANNOUNCED.lock().unwrap().as_ref().map(|service| service.playing);
+    if let Some(playing) = playing {
+        announce(playing);
+    }
+}
+
+/// Take the announcement back.
+fn withdraw() {
+    let dedicated = DEDICATED_DAEMON.lock().unwrap().take();
+    let daemon = crate::discovery::shared_daemon().or(dedicated);
+    if let (Some(daemon), Some(service)) = (daemon, ANNOUNCED.lock().unwrap().take()) {
+        let _ = daemon.unregister(&format!("{}.{SERVICE_TYPE}", service.name));
+    }
+}
+
+const SERVICE_TYPE: &str = "_airplay._tcp.local.";
+
+/// What the phones are told about the music receiver.
+struct Announced {
+    name: String,
+    host: String,
+    /// While a phone plays, Mirr says so in other flags.
+    playing: bool,
+    idle_props: HashMap<String, String>,
+    playing_props: HashMap<String, String>,
+}
+
+impl Announced {
+    /// With all addresses this PC has right now. The library sends each one
+    /// only into its own network, so a virtual machine's does no harm.
+    fn info(&self) -> anyhow::Result<ServiceInfo> {
+        let addresses: Vec<std::net::IpAddr> = crate::network::addresses().into_iter().map(Into::into).collect();
+        let props = if self.playing { &self.playing_props } else { &self.idle_props };
+        ServiceInfo::new(SERVICE_TYPE, &self.name, &self.host, &addresses[..], 7000, Some(props.clone()))
+            .map_err(|e| anyhow::anyhow!("Failed to construct ServiceInfo for mDNS: {e}"))
+    }
+}
+
+/// The device ID and the host name that phones tell this PC from others by.
+/// Both come from the receiver's own key, which is made once per PC and kept.
+fn own_ids(public_key: &[u8; 32]) -> ([u8; 6], String) {
+    let k = public_key;
+    // 02 at the front: made up, not a network card's number
+    let mac = [0x02, k[0], k[1], k[2], k[3], k[4]];
+    let host: String = k[..6].iter().map(|b| format!("{b:02x}")).collect();
+    (mac, format!("mirr-{host}.local."))
 }
 
 /// Ask the phone's player to do something. Returns the status it answered
@@ -103,9 +161,36 @@ pub async fn remote_send(command: RemoteCommand) -> Result<u16, String> {
     let Some(remote) = remote else {
         return Err("remote not available".into());
     };
+    let name = format!("{command:?}");
     let result = remote.send(command).await.map_err(|e| e.to_string());
-    log_remote(&format!("{command:?} -> {result:?}"), false);
+    log_remote(&format!("{name} -> {result:?}"), false);
     result
+}
+
+/// Ask the phone to go straight to a song of its queue. Only for one that the
+/// phone itself listed, so the page can't make up what is sent.
+pub async fn play_queued(id: &str) -> Result<u16, String> {
+    let listed = UP_NEXT.lock().unwrap().iter().any(|song| song.id == id);
+    if !listed || id.is_empty() {
+        return Err("not in the queue".into());
+    }
+    remote_send(RemoteCommand::PlayQueued(id.to_owned())).await
+}
+
+/// Skip this many songs, silently: the ones in between are not meant to be
+/// heard. Stops at the first skip that the phone doesn't take.
+pub async fn skip(count: u8) -> Result<u16, String> {
+    let _quiet = crate::audio::hush();
+    let mut answer = Err("nothing to skip".into());
+    for _ in 0..count {
+        answer = remote_send(RemoteCommand::NextTrack).await;
+        if !matches!(answer, Ok(200..=299)) {
+            break;
+        }
+    }
+    // The last of the skipped songs may still be arriving.
+    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    answer
 }
 
 /// The current session's exchange with the phone, in
@@ -211,13 +296,7 @@ pub fn stop(app: Option<&AppHandle>) {
         let _ = tx.send(());
     }
 
-    let dedicated = DEDICATED_DAEMON.lock().unwrap().take();
-    let daemon = crate::discovery::shared_daemon().or(dedicated);
-    if let Some(daemon) = daemon {
-        if let Some(info) = SERVICE_INFO.lock().unwrap().take() {
-            let _ = daemon.unregister(&info.get_fullname());
-        }
-    }
+    withdraw();
 
     if let Some(app) = app {
         let _ = app.emit("airplay2://status", json!({ "state": "stopped", "detail": "" }));
@@ -246,10 +325,8 @@ pub async fn stop_async(app: Option<&AppHandle>) {
 }
 
 pub fn start(app: AppHandle) -> anyhow::Result<()> {
-    let _lock = match START_LOCK.try_lock() {
-        Ok(guard) => guard,
-        Err(_) => return Ok(()),
-    };
+    // Also held while an earlier receiver clears up after itself, see below.
+    let _lock = START_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
     if RUNNING.load(Ordering::SeqCst) {
         return Ok(()); // already running
@@ -263,10 +340,7 @@ pub fn start(app: AppHandle) -> anyhow::Result<()> {
     };
 
     // Check spatial audio & Dolby Atmos capabilities on the active/effective audio endpoint
-    let (effective_device, spatial_caps) = crate::audio::get_effective_audio_device(
-        &cfg.audio_output_device,
-        cfg.prefer_dolby_atmos,
-    );
+    let (effective_device, spatial_caps) = crate::audio::get_effective_audio_device(&cfg.audio_output_device);
     let effective_target_device = effective_device.as_ref().map(|d| d.id.clone());
 
     let a2_name = if spatial_caps.is_dolby_atmos {
@@ -281,16 +355,19 @@ pub fn start(app: AppHandle) -> anyhow::Result<()> {
     let _ = std::fs::create_dir_all(&identity_dir);
     let identity_path = identity_dir.join("airplay2-identity");
 
+    let identity = Identity::load_or_create(&identity_path)
+        .map_err(|e| anyhow::anyhow!("Failed to load receiver identity: {e}"))?;
+    let (mac, host) = own_ids(&identity.public_key());
+
     let base_receiver = Receiver::builder()
         .name(&a2_name)
         .port(7000)
+        .mac(mac)
         .identity_path(&identity_path)
         .advertise(false)
         .build()
         .map_err(|e| anyhow::anyhow!("Failed to build AirPlay 2 receiver: {e}"))?;
-
-    let identity = Identity::load_or_create(&identity_path)
-        .map_err(|e| anyhow::anyhow!("Failed to load receiver identity: {e}"))?;
+    crate::discovery::own_id(&base_receiver.config().device_id());
 
     let mut config = build_airplay2_config(&a2_name, base_receiver.config(), &spatial_caps);
     let _ = &mut config;
@@ -309,24 +386,15 @@ pub fn start(app: AppHandle) -> anyhow::Result<()> {
     let mut playing = config.clone();
     playing.status_flags |= openairplay2::RELAY_FLAG;
 
-    let lan_ip = crate::aircast::dial::best_lan_ip();
-
-    let host_domain = "mirr-airplay2.local.";
-
-    let service_type = "_airplay._tcp.local.";
-    let service_info = |props: HashMap<String, String>| {
-        ServiceInfo::new(
-            service_type,
-            &a2_name,
-            host_domain,
-            lan_ip.as_str(),
-            7000,
-            Some(props),
-        )
-        .map_err(|e| anyhow::anyhow!("Failed to construct ServiceInfo for mDNS: {e}"))
+    let service = Announced {
+        name: a2_name.clone(),
+        host,
+        playing: false,
+        idle_props: props(&config),
+        playing_props: props(&playing),
     };
-    let s_info = service_info(props(&config))?;
-    let playing_info = service_info(props(&playing))?;
+
+    openairplay2::set_start_volume(crate::audio::music_start_volume);
 
     // STEP 1: BIND PORT 7000 TCP LISTENER FIRST
     // If this fails, no mDNS is registered and RUNNING is NOT flipped to true.
@@ -339,19 +407,14 @@ pub fn start(app: AppHandle) -> anyhow::Result<()> {
         }
     };
 
+    let this_run = RUN.fetch_add(1, Ordering::SeqCst) + 1;
+
     // STEP 2: REGISTER mDNS ADVERTISEMENT AFTER SUCCESSFUL BIND
-    let daemon = crate::discovery::shared_daemon().or_else(|| {
-        let d = mdns_sd::ServiceDaemon::new().ok()?;
-        *DEDICATED_DAEMON.lock().unwrap() = Some(d.clone());
-        Some(d)
-    });
-    if let Some(daemon) = daemon {
-        if let Err(e) = daemon.register(s_info.clone()) {
-            eprintln!("[airplay2::service] mDNS register failed: {e}");
-        } else {
-            *SERVICE_INFO.lock().unwrap() = Some(s_info);
-        }
+    if crate::discovery::shared_daemon().is_none() && std::env::var_os("MIRR_OFFLINE").is_none() {
+        *DEDICATED_DAEMON.lock().unwrap() = mdns_sd::ServiceDaemon::new().ok();
     }
+    *ANNOUNCED.lock().unwrap() = Some(service);
+    announce(false);
 
     // STEP 3: FLIP STATE ATOMICS & SETUP CHANNELS
     RUNNING.store(true, Ordering::SeqCst);
@@ -373,13 +436,7 @@ pub fn start(app: AppHandle) -> anyhow::Result<()> {
                 eprintln!("[airplay2] Failed to convert std listener: {e}");
                 LISTENER_ACTIVE.store(false, Ordering::SeqCst);
                 RUNNING.store(false, Ordering::SeqCst);
-                let dedicated = DEDICATED_DAEMON.lock().unwrap().take();
-                let daemon = crate::discovery::shared_daemon().or(dedicated);
-                if let Some(daemon) = daemon {
-                    if let Some(info) = SERVICE_INFO.lock().unwrap().take() {
-                        let _ = daemon.unregister(&info.get_fullname());
-                    }
-                }
+                withdraw();
                 let _ = SHUTDOWN_TX.lock().unwrap().take();
                 SHUTDOWN_NOTIFY.notify_waiters();
                 let _ = app_clone.emit("airplay2://status", json!({ "state": "error", "detail": e.to_string() }));
@@ -412,7 +469,7 @@ pub fn start(app: AppHandle) -> anyhow::Result<()> {
             while let Some(event) = event_rx.recv().await {
                 match event {
                     Event::SessionStarted { rate, channels, peer } => {
-                        crate::audio::reset_iphone_volume_session();
+                        crate::audio::music_started();
                         crate::audio::set_app_paused(false);
                         let clean_peer = match peer {
                             std::net::IpAddr::V6(v6) => v6.to_ipv4_mapped().map(std::net::IpAddr::V4).unwrap_or(peer),
@@ -451,7 +508,7 @@ pub fn start(app: AppHandle) -> anyhow::Result<()> {
                         crate::discovery::note_client_connected(Some(&peer_str), None, None, None);
                         crate::nowplaying::airplay2_session_started(&app_events);
                         log_remote("session started", true);
-                        announce(Some(&playing_info));
+                        announce(true);
                         set_up_next(&app_events, Vec::new());
                     }
                     Event::Metadata { title, artist, album } => {
@@ -511,7 +568,10 @@ pub fn start(app: AppHandle) -> anyhow::Result<()> {
                         );
                     }
                     Event::Volume { db } => {
-                        crate::audio::apply_iphone_volume_db(&app_events, db);
+                        let music = crate::audio::PhoneSound::Music;
+                        let pc = crate::audio::apply_iphone_volume_db(&app_events, db, music);
+                        let pc = pc.map_or("unchanged".into(), |v| format!("{v:.0}"));
+                        log_remote(&format!("phone volume {db:.1} dB, Windows volume to {pc}"), false);
                     }
                     Event::Remote(remote) => {
                         {
@@ -556,7 +616,7 @@ pub fn start(app: AppHandle) -> anyhow::Result<()> {
                         let _ = app_events.emit("airplay2://flushed", json!({}));
                     }
                     Event::SessionEnded => {
-                        announce(None);
+                        announce(false);
                         set_up_next(&app_events, Vec::new());
                         *REMOTE.lock().unwrap() = None;
                         *OFFERED.lock().unwrap() = None;
@@ -616,14 +676,14 @@ pub fn start(app: AppHandle) -> anyhow::Result<()> {
             }
         }
 
-        // Cleanup mDNS and session state upon termination
-        let dedicated = DEDICATED_DAEMON.lock().unwrap().take();
-        let daemon = crate::discovery::shared_daemon().or(dedicated);
-        if let Some(daemon) = daemon {
-            if let Some(info) = SERVICE_INFO.lock().unwrap().take() {
-                let _ = daemon.unregister(&info.get_fullname());
-            }
+        // Cleanup mDNS and session state upon termination. Not if the receiver
+        // was started again meanwhile: all of this belongs to the new one now,
+        // and stop() has cleared up for this one.
+        let _lock = START_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if RUN.load(Ordering::SeqCst) != this_run {
+            return;
         }
+        withdraw();
         let _ = SHUTDOWN_TX.lock().unwrap().take();
         LISTENER_ACTIVE.store(false, Ordering::SeqCst);
         RUNNING.store(false, Ordering::SeqCst);
@@ -673,6 +733,38 @@ mod tests {
         assert_eq!(map.get("vv").map(|s| s.as_str()), Some("2"));
 
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn every_pc_has_ids_of_its_own() {
+        let (a, b) = (Identity::generate().public_key(), Identity::generate().public_key());
+        assert_eq!(own_ids(&a), own_ids(&a), "the same after a restart");
+        assert_ne!(own_ids(&a).0, own_ids(&b).0);
+        assert_ne!(own_ids(&a).1, own_ids(&b).1);
+        let (mac, host) = own_ids(&[0xab; 32]);
+        assert_eq!((mac, host.as_str()), ([0x02, 0xab, 0xab, 0xab, 0xab, 0xab], "mirr-abababababab.local."));
+    }
+
+    #[test]
+    fn announces_every_address_this_pc_has() {
+        let props = |state: &str| HashMap::from([("flags".to_string(), state.to_string())]);
+        let mut service = Announced {
+            name: "Mirr test Audio".into(),
+            host: "mirr-abababababab.local.".into(),
+            playing: false,
+            idle_props: props("0x4"),
+            playing_props: props("0x804"),
+        };
+        let info = service.info().unwrap();
+        let mut told: Vec<_> = info.get_addresses().iter().map(|ip| ip.to_string()).collect();
+        let mut real: Vec<_> = crate::network::addresses().iter().map(|ip| ip.to_string()).collect();
+        told.sort();
+        real.sort();
+        assert_eq!(told, real);
+        assert_eq!(info.get_property_val_str("flags"), Some("0x4"));
+        assert_eq!(info.get_fullname(), format!("{}.{SERVICE_TYPE}", service.name), "what withdraw() takes back");
+        service.playing = true;
+        assert_eq!(service.info().unwrap().get_property_val_str("flags"), Some("0x804"));
     }
 
     #[test]

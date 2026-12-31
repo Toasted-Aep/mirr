@@ -77,6 +77,18 @@ pub use receiver::{Receiver, ReceiverBuilder};
 pub use remote::{RemoteCommand, RemoteControl};
 pub use sink::{AudioSink, SinkFactory};
 
+static START_VOLUME: std::sync::OnceLock<fn() -> f32> = std::sync::OnceLock::new();
+
+/// Set what is asked for the volume, in AirPlay dB, that a sender starts at.
+/// Without it that is 0, which is full volume.
+pub fn set_start_volume(ask: fn() -> f32) {
+    let _ = START_VOLUME.set(ask);
+}
+
+pub(crate) fn start_volume() -> f32 {
+    START_VOLUME.get().map_or(0.0, |ask| ask())
+}
+
 /// Receiver-wide configuration, resolved by [`ReceiverBuilder::build`].
 #[derive(Debug, Clone)]
 pub struct Config {

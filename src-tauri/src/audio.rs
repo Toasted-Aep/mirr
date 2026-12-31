@@ -3,12 +3,15 @@
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use tauri::{AppHandle, Emitter};
 
-/// Per-app volume stored in fixed-point hundredths of a percent (`0..=10000`, default `70.00%`).
+/// Per-app volume stored in fixed-point hundredths of a percent (`0..=10000`). It starts
+/// at full, so that what is heard is as loud as the phone's volume says.
 /// Controls ONLY Mirr's own audio output (AirPlay 2 `WasapiSink` gain + `uxplay.exe` per-session
 /// `ISimpleAudioVolume`), never Windows system master volume.
-static APP_VOLUME_PCT_X100: AtomicU32 = AtomicU32::new(7000);
+static APP_VOLUME_PCT_X100: AtomicU32 = AtomicU32::new(10000);
 /// Local pause state for AirPlay 2 playback when toggled from the Mirr UI.
 static APP_PAUSED: AtomicBool = AtomicBool::new(false);
+/// How many skips over several songs are under way; Mirr is silent meanwhile.
+static HUSHED: AtomicU32 = AtomicU32::new(0);
 
 pub fn app_volume_pct() -> f32 {
     (APP_VOLUME_PCT_X100.load(Ordering::Relaxed) as f32) / 100.0
@@ -25,13 +28,27 @@ pub fn set_app_volume_pct_state(pct: f32) -> f32 {
 }
 
 /// Linear amplitude gain (`0.0..=1.0`) applied to Mirr's `WasapiSink` PCM output.
-/// Uses a smooth quadratic perceptual taper (`(pct/100)^2`) and returns `0.0` while paused.
+/// Uses a smooth quadratic perceptual taper (`(pct/100)^2`) and returns `0.0` while paused or hushed.
 pub fn app_volume_gain() -> f32 {
-    if APP_PAUSED.load(Ordering::Relaxed) {
+    if APP_PAUSED.load(Ordering::Relaxed) || HUSHED.load(Ordering::Relaxed) > 0 {
         return 0.0;
     }
     let lin = (app_volume_pct() / 100.0).clamp(0.0, 1.0);
     lin * lin
+}
+
+/// Silence that lasts as long as this value lives, whatever ends it.
+pub struct Hush(());
+
+pub fn hush() -> Hush {
+    HUSHED.fetch_add(1, Ordering::Relaxed);
+    Hush(())
+}
+
+impl Drop for Hush {
+    fn drop(&mut self) {
+        HUSHED.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 pub fn is_app_paused() -> bool {
@@ -83,6 +100,7 @@ mod win_audio {
     use super::{AudioDevice, SpatialCapabilities};
     use windows::core::{PCWSTR, PWSTR, Result, GUID};
     use windows::Win32::Foundation::{PROPERTYKEY, RPC_E_CHANGED_MODE, S_OK, S_FALSE};
+    use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
     use windows::Win32::Media::Audio::*;
     use windows::Win32::System::Com::StructuredStorage::{PropVariantClear, PROPVARIANT};
     use windows::Win32::System::Com::*;
@@ -432,6 +450,32 @@ mod win_audio {
         }
     }
 
+    /// The Windows volume of one output, the one its speaker icon shows. Never
+    /// falls back to another output: turning up the wrong one is worse than none.
+    unsafe fn endpoint_volume(device_id: &str) -> Result<IAudioEndpointVolume> {
+        let enumerator: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+        enumerator.GetDevice(&windows::core::HSTRING::from(device_id))?.Activate(CLSCTX_ALL, None)
+    }
+
+    pub fn windows_volume(device_id: &str) -> Result<f32> {
+        unsafe {
+            let _com = ComGuard::new();
+            Ok(endpoint_volume(device_id)?.GetMasterVolumeLevelScalar()? * 100.0)
+        }
+    }
+
+    pub fn set_windows_volume(pct: f32, unmute: bool, device_id: &str) -> Result<()> {
+        unsafe {
+            let _com = ComGuard::new();
+            let volume = endpoint_volume(device_id)?;
+            volume.SetMasterVolumeLevelScalar((pct / 100.0).clamp(0.0, 1.0), std::ptr::null())?;
+            if unmute && volume.GetMute()?.as_bool() {
+                volume.SetMute(false, std::ptr::null())?;
+            }
+            Ok(())
+        }
+    }
+
     pub fn list_devices() -> Vec<AudioDevice> {
         let mut result = Vec::new();
         unsafe {
@@ -650,98 +694,268 @@ pub fn resolve_device_name(identifier: Option<&str>) -> Option<String> {
     Some(id_or_name.to_string())
 }
 
-pub fn find_dolby_atmos_device() -> Option<AudioDevice> {
-    let devs = list_devices();
-    devs.into_iter().find(|d| d.is_dolby_atmos)
-}
-
-/// Resolve the active Windows audio endpoint ID from the current `EngineConfig`
-/// (honoring explicit device selection or `prefer_dolby_atmos`).
+/// Resolve the active Windows audio endpoint ID from the current `EngineConfig`.
 pub fn effective_audio_device_id() -> Option<String> {
     let cfg = crate::engines::get_config();
-    let (dev, _) = get_effective_audio_device(&cfg.audio_output_device, cfg.prefer_dolby_atmos);
+    let (dev, _) = get_effective_audio_device(&cfg.audio_output_device);
     dev.map(|d| d.id)
 }
 
+/// The Windows volume of an output, 0 to 100.
+pub fn windows_volume(device_id: &str) -> Result<f32, String> {
+    #[cfg(windows)]
+    return win_audio::windows_volume(device_id).map_err(|e| e.to_string());
+    #[cfg(not(windows))]
+    Err(format!("no Windows volume for {device_id}"))
+}
+
+/// Set it, and end a mute if asked to. Otherwise a muted PC stays muted.
+pub fn set_windows_volume(pct: f32, unmute: bool, device_id: &str) -> Result<(), String> {
+    if !pct.is_finite() {
+        return Err("invalid volume".into());
+    }
+    #[cfg(windows)]
+    return win_audio::set_windows_volume(pct, unmute, device_id).map_err(|e| e.to_string());
+    #[cfg(not(windows))]
+    Err(format!("no Windows volume for {device_id} ({unmute})"))
+}
+
+/// Turns the volume a phone reports into the PC's volume.
 #[derive(Default)]
 pub struct IphoneVolumeTracker {
     last_db: Option<f32>,
+    told: Option<Told>,
+    /// The phone asked for the volume again since its last report.
+    asked: Option<std::time::Instant>,
+    /// Where the PC's volume is, as far as phones moved it.
+    pc: f32,
+    /// The phone's slider was at the first while the PC's was at the second.
+    met: Option<(f32, f32)>,
+}
+
+/// The volume that a phone is told to start at when it connects.
+struct Told {
+    db: f32,
+    at: std::time::Instant,
+    /// The phone has taken it on, so whatever comes next is somebody's doing.
+    arrived: bool,
+}
+
+/// A phone reports the volume it was told, though not to the last digit.
+const SAME_DB: f32 = 1.0;
+/// How long a phone that connects may take to arrive at the volume it was told.
+const ARRIVING: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// The PC's volume, 0 to 100, on AirPlay's scale: 0 is full, -30 the bottom of
+/// the phone's slider, -144 silent.
+pub fn volume_to_db(pct: f32) -> f32 {
+    if pct <= 0.0 { -144.0 } else { -30.0 + 30.0 * pct.min(100.0) / 100.0 }
+}
+
+fn db_to_volume(db: f32) -> f32 {
+    ((db + 30.0) / 30.0 * 100.0).clamp(0.0, 100.0)
 }
 
 impl IphoneVolumeTracker {
     pub fn reset(&mut self) {
-        self.last_db = None;
+        *self = Self::default();
     }
 
-    /// Translate an incoming AirPlay `volume: <db>` update into a discrete PC
-    /// master volume adjustment (`+/- step`), suppressing only the initial
-    /// session handshake value and supporting repeated presses at 0.0 / -30 / -144 dB.
-    pub fn compute_next_volume(&mut self, db: f32, current_pc_vol: f32, step: u32) -> Option<f32> {
-        if !db.is_finite() {
+    /// A phone connected and is told to start at `db`; the PC's volume is `pc`.
+    /// They differ when the PC's was changed too late to tell the phone.
+    pub fn connected(&mut self, db: f32, pc: f32) {
+        let told = Told { db, at: std::time::Instant::now(), arrived: false };
+        *self = Self { told: Some(told), pc, met: Some((db_to_volume(db), pc)), ..Self::default() };
+    }
+
+    /// The phone asked again, and got the answer from when it connected.
+    pub fn asked_again(&mut self) {
+        self.asked = Some(std::time::Instant::now());
+    }
+
+    /// `db` is only the phone taking on a volume. Nobody turned anything.
+    fn is_echo(&mut self, db: f32) -> bool {
+        let asked = self.asked.take().is_some_and(|at| at.elapsed() < ARRIVING);
+        let Some(told) = self.told.as_mut() else { return false };
+        let same = (db - told.db).abs() <= SAME_DB;
+        let echo = (same && (self.last_db.is_none() || asked)) || (!told.arrived && told.at.elapsed() < ARRIVING);
+        told.arrived |= same || !echo;
+        echo
+    }
+
+    /// Where the PC's volume belongs when the phone's is at `phone`. Both have
+    /// the same ends. In between they only differ if they did from the start.
+    fn pc_volume(&self, phone: f32) -> f32 {
+        match self.met {
+            Some((from, pc)) if (from - pc).abs() >= 0.5 && phone > 0.0 => {
+                if phone < from {
+                    pc * phone / from
+                } else if from < 100.0 {
+                    pc + (100.0 - pc) * (phone - from) / (100.0 - from)
+                } else {
+                    pc
+                }
+            }
+            _ => phone,
+        }
+    }
+
+    /// Where the PC's volume belongs, 0 to 100, for the `db` AirPlay sent: 0 is
+    /// full, -30 the bottom of the phone's slider, -144 silent. The flag says
+    /// that the phone was turned up. None when the phone only repeats itself,
+    /// as it does on a skip, or takes on the volume it was told: a volume
+    /// changed on the PC meanwhile stays.
+    pub fn next_volume(&mut self, db: f32) -> Option<(f32, bool)> {
+        if !db.is_finite() || self.last_db.is_some_and(|last| (db - last).abs() <= 0.05) {
             return None;
         }
-        let step_f = step.clamp(1, 50) as f32;
-        match self.last_db {
-            None => {
-                self.last_db = Some(db);
-                None
-            }
-            Some(prev) => {
-                let dir = if db > prev + 0.05 {
-                    1.0
-                } else if db < prev - 0.05 {
-                    -1.0
-                } else if db >= -0.05 {
-                    // Repeated Volume Up press while iPhone is already at max (0 dB)
-                    1.0
-                } else if db <= -29.95 {
-                    // Repeated Volume Down press while iPhone is already at min/mute (-30 or -144 dB)
-                    -1.0
-                } else {
-                    return None;
-                };
-                self.last_db = Some(db);
-                Some((current_pc_vol + dir * step_f).clamp(0.0, 100.0).round())
-            }
+        let echo = self.is_echo(db);
+        let before = self.last_db.or(self.told.as_ref().map(|told| told.db));
+        self.last_db = Some(db);
+        if echo {
+            self.met = Some((db_to_volume(db), self.pc));
+            return None;
         }
+        self.pc = self.pc_volume(db_to_volume(db));
+        Some((self.pc, before.is_some_and(|before| db > before)))
     }
 }
 
 static IPHONE_VOL_TRACKER: once_cell::sync::Lazy<std::sync::Mutex<IphoneVolumeTracker>> =
     once_cell::sync::Lazy::new(|| std::sync::Mutex::new(IphoneVolumeTracker::default()));
 
-/// Reset iPhone volume delta tracking when a new AirPlay / AirPlay 2 session starts.
-pub fn reset_iphone_volume_session() {
-    IPHONE_VOL_TRACKER.lock().unwrap().reset();
+/// A phone connected and is told to start at `told`, 0 to 100. Until somebody
+/// turns it there, the PC's volume stays as it is.
+pub fn phone_connected(told: f32) {
+    let pc = phone_start_volume().unwrap_or(told);
+    IPHONE_VOL_TRACKER.lock().unwrap().connected(volume_to_db(told), pc);
 }
 
-/// Apply an iPhone hardware volume button press (`db` from AirPlay 1/2) to the
-/// active PC playback endpoint using `EngineConfig::iphone_volume_step`.
-pub fn apply_iphone_volume_db(app: &AppHandle, db: f32) {
-    let dev_id = effective_audio_device_id();
-    let current_vol = get_volume(dev_id.as_deref()).unwrap_or(50.0);
-    let step = crate::engines::get_config().iphone_volume_step;
-    let next_vol = {
-        let mut tracker = IPHONE_VOL_TRACKER.lock().unwrap();
-        tracker.compute_next_volume(db, current_vol, step)
-    };
-    if let Some(target_vol) = next_vol {
-        let _ = set_volume(target_vol, dev_id.as_deref());
-        let _ = app.emit(
-            "audio://volume-changed",
-            serde_json::json!({ "volume": target_vol }),
-        );
-        let _ = app.emit(
-            "airplay2://volume",
-            serde_json::json!({ "db": db, "percent": target_vol / 100.0 }),
-        );
+pub fn phone_asked_volume_again() {
+    IPHONE_VOL_TRACKER.lock().unwrap().asked_again();
+}
+
+/// The Windows volume of the output that a phone's sound will come from.
+pub fn phone_start_volume() -> Option<f32> {
+    windows_volume(&effective_audio_device_id()?).ok()
+}
+
+/// A phone that is about to play music asks what volume to start at, in dB.
+pub fn music_start_volume() -> f32 {
+    let pc = phone_start_volume().unwrap_or(100.0);
+    let db = volume_to_db(pc);
+    IPHONE_VOL_TRACKER.lock().unwrap().connected(db, pc);
+    db
+}
+
+/// Music starts. Most phones have asked for the volume just before.
+pub fn music_started() {
+    let just_asked = |t: &Told| t.at.elapsed() < std::time::Duration::from_secs(10);
+    if !IPHONE_VOL_TRACKER.lock().unwrap().told.as_ref().is_some_and(just_asked) {
+        music_start_volume();
     }
 }
 
-pub fn get_effective_audio_device(
-    configured_device: &str,
-    prefer_dolby_atmos: bool,
-) -> (Option<AudioDevice>, SpatialCapabilities) {
+/// A change up to this many points is made at once, a larger one glides.
+const VOLUME_AT_ONCE: f32 = 10.0;
+const GLIDE: std::time::Duration = std::time::Duration::from_millis(400);
+const GLIDE_STEP: std::time::Duration = std::time::Duration::from_millis(15);
+
+/// Where a glide is, `done` being 0 to 1: fast at first, soft at the end.
+fn glide_at(from: f32, to: f32, done: f32) -> f32 {
+    if done >= 1.0 {
+        return to;
+    }
+    to + (from - to) * (1.0 - done).powi(3)
+}
+
+/// A volume the phone asked for.
+struct PhoneVolume {
+    target: f32,
+    unmute: bool,
+    sound: PhoneSound,
+}
+
+impl PhoneVolume {
+    /// The newest value counts, but a mute ended on the way there stays ended.
+    fn take_over(&mut self, newer: PhoneVolume) {
+        *self = PhoneVolume { unmute: self.unmute || newer.unmute, ..newer };
+    }
+}
+
+/// Moves the Windows volume to wherever the phone's is. Has a thread of its
+/// own, since finding the output takes longer than a drag on the phone takes to
+/// send the next value: what came meanwhile is skipped.
+fn follow_phone_volume(app: AppHandle, changes: std::sync::mpsc::Receiver<PhoneVolume>) {
+    use std::sync::mpsc::RecvTimeoutError;
+    use std::time::{Duration, Instant};
+    let mut output: Option<(String, PhoneSound, Instant)> = None;
+    let mut newer = None;
+    while let Some(mut wanted) = newer.take().or_else(|| changes.recv().ok()) {
+        while let Ok(newer) = changes.try_recv() {
+            wanted.take_over(newer);
+        }
+        // Looked up again after a rest, and whenever Windows refuses it.
+        let id = match output.take() {
+            Some((id, sound, used)) if sound == wanted.sound && used.elapsed() < Duration::from_secs(2) => id,
+            _ => match effective_audio_device_id() {
+                Some(id) => id,
+                None => continue,
+            },
+        };
+        let Ok(from) = windows_volume(&id) else { continue };
+        let to = wanted.target;
+        if (to - from).abs() >= 0.5 {
+            let _ = app.emit("audio://pc-volume", serde_json::json!({ "volume": to }));
+        }
+        let started = Instant::now();
+        let mut done = if (to - from).abs() <= VOLUME_AT_ONCE { 1.0 } else { 0.0 };
+        while set_windows_volume(glide_at(from, to, done), wanted.unmute, &id).is_ok() {
+            if done >= 1.0 {
+                output = Some((id, wanted.sound, Instant::now()));
+                break;
+            }
+            match changes.recv_timeout(GLIDE_STEP) {
+                Ok(change) => {
+                    newer = Some(change);
+                    output = Some((id, wanted.sound, Instant::now()));
+                    break;
+                }
+                Err(RecvTimeoutError::Timeout) => done = started.elapsed().as_secs_f32() / GLIDE.as_secs_f32(),
+                Err(RecvTimeoutError::Disconnected) => return,
+            }
+        }
+    }
+}
+
+/// Where the phone's sound comes out: music plays through Mirr itself, a
+/// mirrored screen's sound through the mirroring engine.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PhoneSound {
+    Music,
+    Mirroring,
+}
+
+/// Give the PC the volume the phone reports (`db` from AirPlay 1/2), on the
+/// output its sound comes from. Mirr's own volume (its slider) stays as it is.
+/// Returns where the Windows volume goes, or None when the phone only repeats itself.
+pub fn apply_iphone_volume_db(app: &AppHandle, db: f32, sound: PhoneSound) -> Option<f32> {
+    static CHANGES: once_cell::sync::OnceCell<std::sync::mpsc::Sender<PhoneVolume>> = once_cell::sync::OnceCell::new();
+    let (target, louder) = IPHONE_VOL_TRACKER.lock().unwrap().next_volume(db)?;
+    let changes = CHANGES.get_or_init(|| {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let app = app.clone();
+        std::thread::spawn(move || follow_phone_volume(app, receiver));
+        sender
+    });
+    // Only turning the phone up ends a mute: a muted PC never gets loud by itself.
+    changes.send(PhoneVolume { target, unmute: louder && target > 0.0, sound }).ok()?;
+    Some(target)
+}
+
+/// The output that the phone's sound comes from: the one chosen in Mirr, or
+/// else the one Windows uses.
+pub fn get_effective_audio_device(configured_device: &str) -> (Option<AudioDevice>, SpatialCapabilities) {
     let devs = list_devices();
     let def_dev = devs.iter().find(|d| d.is_default).cloned();
 
@@ -753,21 +967,7 @@ pub fn get_effective_audio_device(
         }
     }
 
-    // 2. If prefer_dolby_atmos is enabled, utilize a Dolby Atmos device if available
-    if prefer_dolby_atmos {
-        if let Some(ref def) = def_dev {
-            if def.is_dolby_atmos {
-                let caps = get_spatial_capabilities(Some(&def.id));
-                return (Some(def.clone()), caps);
-            }
-        }
-        if let Some(atmos_dev) = find_dolby_atmos_device() {
-            let caps = get_spatial_capabilities(Some(&atmos_dev.id));
-            return (Some(atmos_dev), caps);
-        }
-    }
-
-    // 3. Fall back to Windows default device
+    // 2. Fall back to Windows default device
     if let Some(ref def) = def_dev {
         let caps = get_spatial_capabilities(Some(&def.id));
         return (Some(def.clone()), caps);
@@ -809,6 +1009,9 @@ pub fn ensure_watcher(app: AppHandle) {
             if crate::embed::engine_pid() != 0 {
                 let _ = win_audio::set_volume(cur_app_vol, poll_dev_id.as_deref());
             }
+            if let Some(volume) = poll_dev_id.as_deref().and_then(|id| windows_volume(id).ok()) {
+                crate::engines::keep_start_volume(&app, volume);
+            }
             if (cur_app_vol - last_volume).abs() >= 0.5 {
                 last_volume = cur_app_vol;
                 let _ = app.emit("audio://volume-changed", serde_json::json!({ "volume": cur_app_vol }));
@@ -824,10 +1027,7 @@ pub fn ensure_watcher(app: AppHandle) {
             }
 
             let cfg = crate::engines::get_config();
-            let (effective_device, current_spatial) = get_effective_audio_device(
-                &cfg.audio_output_device,
-                cfg.prefer_dolby_atmos,
-            );
+            let (effective_device, current_spatial) = get_effective_audio_device(&cfg.audio_output_device);
             let effective_id = effective_device.as_ref().map(|d| d.id.clone());
 
             let effective_changed = match &last_effective_id {
@@ -991,13 +1191,14 @@ mod tests {
         println!("Default spatial capabilities: {:?}", default_spatial);
         assert!(default_spatial.max_channels >= 1);
 
-        // Check if laptop speakers are detected with Dolby Atmos
+        // Not every PC has Dolby: the list and a look at the device itself must agree
         if let Some(speakers) = devs.iter().find(|d| d.name.contains("Speakers") || d.name.contains("Realtek")) {
             println!("Testing Laptop Speakers specifically: {:?}", speakers);
             let speaker_caps = get_spatial_capabilities(Some(&speakers.id));
             println!("Speaker spatial capabilities: {:?}", speaker_caps);
-            assert!(speaker_caps.is_dolby_atmos, "Laptop speakers with DAX3 should be detected as Dolby Atmos");
-            assert!(speaker_caps.is_spatial_supported, "Spatial audio should be supported on speakers");
+            assert_eq!(speaker_caps.is_dolby_atmos, speakers.is_dolby_atmos, "The list and the device must agree on Dolby Atmos");
+            assert_eq!(speaker_caps.is_spatial_supported, speakers.supports_spatial, "The list and the device must agree on spatial audio");
+            assert!(speaker_caps.is_spatial_supported || !speaker_caps.is_dolby_atmos, "Dolby Atmos is spatial audio");
         }
     }
 
@@ -1041,50 +1242,113 @@ mod tests {
         assert_eq!(caps_by_name.is_dolby_atmos, caps_by_id.is_dolby_atmos);
         assert_eq!(caps_by_name.is_spatial_supported, caps_by_id.is_spatial_supported);
 
-        // Test effective device with prefer_dolby_atmos = true
-        let (eff_dev, eff_caps) = get_effective_audio_device("default", true);
-        if devs.iter().any(|d| d.is_dolby_atmos) {
-            assert!(eff_caps.is_dolby_atmos, "Should select Dolby Atmos endpoint when available");
-            assert!(eff_dev.as_ref().map(|d| d.is_dolby_atmos).unwrap_or(false));
-        }
-
-        // Test effective device with prefer_dolby_atmos = false
-        let (eff_dev_nopref, _) = get_effective_audio_device("default", false);
+        // The output that Windows uses, whether or not another one has Dolby
+        let (eff_dev, eff_caps) = get_effective_audio_device("default");
         let def_dev = get_default_device();
-        assert_eq!(eff_dev_nopref.map(|d| d.id), def_dev.map(|d| d.id));
+        assert_eq!(eff_dev.map(|d| d.id), def_dev.as_ref().map(|d| d.id.clone()));
+        assert_eq!(eff_caps.is_dolby_atmos, get_spatial_capabilities(def_dev.as_ref().map(|d| d.id.as_str())).is_dolby_atmos);
+
+        // A choice in Mirr's settings still counts
+        for dev in &devs {
+            assert_eq!(get_effective_audio_device(&dev.id).0.map(|d| d.id), Some(dev.id.clone()));
+        }
     }
 
     #[test]
-    fn test_iphone_volume_tracker_increments_and_bounds() {
+    fn test_iphone_volume_becomes_the_pc_volume() {
         let mut tracker = IphoneVolumeTracker::default();
+        let mut pct = |db| tracker.next_volume(db).map(|(pct, louder)| (pct.round() as i32, louder));
 
-        // Initial session handshake packet must establish baseline without changing PC volume
-        assert_eq!(tracker.compute_next_volume(-15.0, 40.0, 5), None);
+        // The first value of a session counts, but isn't "turned up"
+        assert_eq!(pct(-20.0), Some((33, false)));
+        // One press on the phone is a sixteenth of its slider
+        assert_eq!(pct(-18.125), Some((40, true)));
+        assert_eq!(pct(-20.0), Some((33, false)));
+        // A repeat leaves a volume changed on the PC alone
+        assert_eq!(pct(-20.0), None);
+        // Both ends, and silent
+        assert_eq!(pct(0.0), Some((100, true)));
+        assert_eq!(pct(-30.0), Some((0, false)));
+        assert_eq!(pct(-144.0), Some((0, false)));
+        assert_eq!(pct(-15.0), Some((50, true)));
 
-        // Volume Up button press increments by default step 5
-        assert_eq!(tracker.compute_next_volume(-13.125, 40.0, 5), Some(45.0));
-
-        // Duplicate intermediate dB packet causes no spurious jump
-        assert_eq!(tracker.compute_next_volume(-13.125, 45.0, 5), None);
-
-        // Volume Down button press decrements by default step 5
-        assert_eq!(tracker.compute_next_volume(-15.0, 45.0, 5), Some(40.0));
-
-        // Custom modifier step (e.g. 12)
-        assert_eq!(tracker.compute_next_volume(-10.0, 40.0, 12), Some(52.0));
-
-        // Clamped repeats at max (0.0 dB) still step up until 100
-        assert_eq!(tracker.compute_next_volume(0.0, 92.0, 5), Some(97.0));
-        assert_eq!(tracker.compute_next_volume(0.0, 97.0, 5), Some(100.0));
-
-        // Clamped repeats at min / mute (-30 / -144 dB) still step down until 0
-        assert_eq!(tracker.compute_next_volume(-30.0, 8.0, 5), Some(3.0));
-        assert_eq!(tracker.compute_next_volume(-144.0, 3.0, 5), Some(0.0));
-        assert_eq!(tracker.compute_next_volume(-144.0, 0.0, 5), Some(0.0));
-
-        // Reset forgets baseline
+        // The next session starts afresh
         tracker.reset();
-        assert_eq!(tracker.compute_next_volume(-12.0, 50.0, 5), None);
+        assert_eq!(tracker.next_volume(-15.0), Some((50.0, false)));
+    }
+
+    #[test]
+    fn test_connecting_leaves_the_pc_volume_alone() {
+        let round = |change: Option<(f32, bool)>| change.map(|(pct, louder)| (pct.round() as i32, louder));
+        let long_ago = std::time::Instant::now().checked_sub(ARRIVING * 2).unwrap();
+        let start = volume_to_db(40.0);
+        assert_eq!((start, volume_to_db(100.0), volume_to_db(0.0)), (-18.0, 0.0, -144.0));
+
+        let mut tracker = IphoneVolumeTracker::default();
+        tracker.next_volume(-3.0); // from the session before
+        tracker.connected(start, 40.0);
+        assert_eq!(tracker.next_volume(-18.01), None, "the phone takes on what it was told");
+        assert_eq!(round(tracker.next_volume(-16.125)), Some((46, true)), "one press, right after that");
+        assert_eq!(round(tracker.next_volume(-144.0)), Some((0, false)), "silent");
+        assert_eq!(round(tracker.next_volume(start)), Some((40, true)), "back to where it began");
+
+        // One that reports nothing until somebody turns it, much later
+        tracker.connected(start, 40.0);
+        tracker.told.as_mut().unwrap().at = long_ago;
+        assert_eq!(round(tracker.next_volume(-15.0)), Some((50, true)));
+        // One that asks again and gets the old answer: the PC stays at 50
+        tracker.asked_again();
+        assert_eq!(tracker.next_volume(start), None);
+        assert!(tracker.next_volume(-16.0).is_some_and(|(pct, louder)| louder && pct > 50.0));
+    }
+
+    #[test]
+    fn test_a_start_volume_that_is_out_of_date_is_never_applied() {
+        let start = volume_to_db(25.0);
+        let after = |db: f32| {
+            let mut tracker = IphoneVolumeTracker::default();
+            tracker.connected(start, 60.0);
+            assert_eq!(tracker.next_volume(start), None);
+            tracker.next_volume(db).unwrap()
+        };
+        // Louder is louder than the PC was, and softer is softer
+        assert!((60.5..65.0).contains(&after(start + 1.875).0));
+        assert!((40.0..59.5).contains(&after(start - 1.875).0));
+        assert_eq!((after(0.0).0, after(-144.0).0), (100.0, 0.0), "both ends stay the ends");
+
+        // A phone that comes with a volume of its own, and keeps it
+        let mut tracker = IphoneVolumeTracker::default();
+        tracker.connected(start, 25.0);
+        assert_eq!(tracker.next_volume(0.0), None);
+        tracker.told.as_mut().unwrap().at -= ARRIVING;
+        assert_eq!(tracker.next_volume(-15.0), Some((12.5, false)));
+    }
+
+    #[test]
+    fn test_volume_glide_goes_one_way_and_arrives() {
+        for (from, to) in [(10.0, 80.0), (90.0, 0.0)] {
+            let path: Vec<f32> = (0..=20).map(|step| glide_at(from, to, step as f32 / 20.0)).collect();
+            assert_eq!((path[0], path[20], glide_at(from, to, 1.3)), (from, to, to));
+            assert!(path.windows(2).all(|p| (p[1] > p[0]) == (to > from) && p[1] != p[0]));
+        }
+    }
+
+    #[test]
+    fn test_newest_phone_volume_wins_and_keeps_a_mute_ended() {
+        let at = |target, unmute| PhoneVolume { target, unmute, sound: PhoneSound::Music };
+        let mut wanted = at(40.0, true);
+        wanted.take_over(at(33.0, false));
+        assert_eq!((wanted.target, wanted.unmute), (33.0, true));
+    }
+
+    #[test]
+    fn test_windows_volume_reads_and_rejects_unknown_outputs() {
+        assert!(windows_volume("{no-such-output}").is_err());
+        assert!(set_windows_volume(f32::NAN, false, "{no-such-output}").is_err());
+        assert!(set_windows_volume(50.0, false, "{no-such-output}").is_err());
+        if let Some(device) = get_default_device() {
+            assert!((0.0..=100.0).contains(&windows_volume(&device.id).unwrap()));
+        }
     }
 
     #[test]
@@ -1225,6 +1489,14 @@ mod tests {
         set_app_paused(true);
         assert_eq!(app_volume_gain(), 0.0);
         assert_eq!(app_volume_pct(), 100.0);
+
+        // A hush silences it too, only while one is held
+        set_app_paused(false);
+        let (first, second) = (hush(), hush());
+        drop(first);
+        assert_eq!(app_volume_gain(), 0.0);
+        drop(second);
+        assert!((app_volume_gain() - 1.0).abs() < 1e-4);
 
         // NaN and out-of-range values clamp cleanly
         set_app_paused(false);

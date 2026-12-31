@@ -16,13 +16,13 @@ use std::time::Duration;
 
 use tauri::{AppHandle, Emitter, Manager};
 use windows::core::BOOL;
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM};
 use windows::Win32::Graphics::Gdi::{CreateRoundRectRgn, SetWindowRgn};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetClassNameW, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId,
-    GetClientRect, IsWindow, IsWindowVisible, MoveWindow, PostMessageW, SetParent, SetWindowLongPtrW,
+    GetClientRect, IsWindow, IsWindowVisible, MoveWindow, SetParent, SetWindowLongPtrW,
     SetWindowPos, ShowWindow, GWL_EXSTYLE, GWL_STYLE, HWND_TOP, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_SHOWNA, WM_CLOSE, WS_CHILD, WS_CLIPSIBLINGS, WS_VISIBLE,
+    SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_SHOWNA, WS_CHILD, WS_CLIPSIBLINGS, WS_VISIBLE,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
@@ -54,8 +54,8 @@ static WATCHER_STARTED: AtomicBool = AtomicBool::new(false);
 /// Remaining fast watcher ticks: >0 means a mirror handshake is plausibly in
 /// flight, so keep sweeping for the video window 4x/s. Burned down one per tick.
 static SEEK_TICKS: AtomicU32 = AtomicU32::new(0);
-/// A `note_stream_stop` grace-period thread is already running.
-static STOP_PENDING: AtomicBool = AtomicBool::new(false);
+/// A video window that was put away because its picture stopped (0 = none).
+static PUT_AWAY: AtomicIsize = AtomicIsize::new(0);
 
 /// How long (in fast ticks) one `connection request` keeps the watcher hot.
 /// 60 * 250 ms = 15 s, comfortably longer than the handshake-to-first-frame gap
@@ -66,6 +66,7 @@ pub fn set_engine_pid(pid: u32) {
     if ENGINE_PID.swap(pid, Ordering::SeqCst) != pid {
         FAILED_HWND.store(0, Ordering::SeqCst);
         DETECTED_HWND.store(0, Ordering::SeqCst);
+        PUT_AWAY.store(0, Ordering::SeqCst);
     }
 }
 
@@ -110,49 +111,40 @@ pub fn set_video_visible(visible: bool) {
     }
 }
 
-/// The engine logged a teardown/close marker. UxPlay sometimes leaves a frozen
-/// last frame in place instead of closing its window — give it a grace period,
-/// then close (or as a last resort hide) the window ourselves so the UI can
-/// return to the idle state.
-pub fn note_stream_stop(app: AppHandle) {
-    // One teardown prints several matching markers in a row ("teardown",
-    // "connection closed", "video renderer reset", ...), and both pipes are
-    // read by their own thread — unguarded, each line started its own ~2 s
-    // thread and they raced to close/hide the same HWND. At most one in flight.
-    if STOP_PENDING.swap(true, Ordering::SeqCst) {
-        return;
-    }
-    std::thread::spawn(move || {
-        stop_after_grace(app);
-        // Single exit point: every early return inside stop_after_grace lands
-        // here, so the guard can never stick and swallow a later teardown.
-        STOP_PENDING.store(false, Ordering::SeqCst);
-    });
-}
-
-fn stop_after_grace(app: AppHandle) {
-    std::thread::sleep(Duration::from_millis(1200));
-    let hwnd = VIDEO_HWND.load(Ordering::SeqCst);
+/// The picture stopped, but the phone is still connected: take the frozen last
+/// frame off the window. UxPlay's window is only hidden, never closed. UxPlay
+/// goes on using a window that was closed from outside, and every later session
+/// is then without a picture until it is started again.
+pub fn put_picture_away(app: &AppHandle) {
+    let hwnd = VIDEO_HWND.swap(0, Ordering::SeqCst);
     if hwnd == 0 {
         return; // already gone — the watcher handled it
     }
+    PUT_AWAY.store(hwnd, Ordering::SeqCst);
     unsafe {
-        let h = HWND(hwnd as _);
-        if IsWindow(Some(h)).as_bool() {
-            let _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0));
-        }
+        let _ = ShowWindow(HWND(hwnd as _), SW_HIDE);
     }
-    std::thread::sleep(Duration::from_millis(800));
-    if VIDEO_HWND.load(Ordering::SeqCst) != hwnd {
-        return; // watcher noticed the close in the meantime
+    session_ended(app);
+}
+
+/// The same phone sends a picture again. If UxPlay still has the window from
+/// before, it doesn't open another one.
+pub fn bring_picture_back(app: &AppHandle) {
+    let hwnd = PUT_AWAY.swap(0, Ordering::SeqCst);
+    let h = HWND(hwnd as _);
+    if hwnd == 0 || !unsafe { IsWindow(Some(h)) }.as_bool() {
+        return;
     }
-    unsafe {
-        let h = HWND(hwnd as _);
-        if IsWindow(Some(h)).as_bool() {
-            let _ = ShowWindow(h, SW_HIDE); // frozen-frame window refuses to die
-        }
-    }
-    VIDEO_HWND.store(0, Ordering::SeqCst);
+    VIDEO_HWND.store(hwnd, Ordering::SeqCst);
+    let (width, height) = crate::engines::video_size().unwrap_or_default();
+    let _ = app.emit(
+        "mirror://started",
+        serde_json::json!({ "engine": "uxplay", "pid": engine_pid(), "target": null, "width": width, "height": height }),
+    );
+    set_video_visible(VISIBLE.load(Ordering::SeqCst));
+}
+
+fn session_ended(app: &AppHandle) {
     *APPLIED.lock().unwrap() = None;
     let _ = app.emit("mirror://ended", ());
     crate::discovery::note_client_disconnected();
@@ -193,10 +185,7 @@ pub fn ensure_watcher(app: AppHandle) {
             let h = HWND(embedded as _);
             if !unsafe { IsWindow(Some(h)).as_bool() } {
                 VIDEO_HWND.store(0, Ordering::SeqCst);
-                *APPLIED.lock().unwrap() = None;
-                let _ = app.emit("mirror://ended", ());
-                crate::discovery::note_client_disconnected();
-                crate::discovery::emit_devices();
+                session_ended(&app);
             } else if let Some(rect) = *TARGET.lock().unwrap() {
                 // re-assert the latest rect; apply_rect dedupes via APPLIED,
                 // so this only costs Win32 calls when something changed
@@ -281,7 +270,8 @@ fn find_video_window(pid: u32) -> Option<HWND> {
         let mut class = [0u16; 64];
         let n = unsafe { GetClassNameW(hwnd, &mut class) } as usize;
         let class = String::from_utf16_lossy(&class[..n]).to_ascii_uppercase();
-        if class == "CONSOLEWINDOWCLASS" || class.contains("IME") {
+        // QT: the settings window and the questions of UxPlay 2
+        if class == "CONSOLEWINDOWCLASS" || class.contains("IME") || class.starts_with("QT") {
             return BOOL(1);
         }
         let mut r = windows::Win32::Foundation::RECT::default();
@@ -348,9 +338,6 @@ fn embed(app: &AppHandle, child: HWND, rect: DockRect) -> anyhow::Result<()> {
     // Fresh window: forget whatever was applied to the previous session's
     // window so apply_rect can't dedupe against stale state.
     *APPLIED.lock().unwrap() = None;
-    // A new session is live: drop any leftover teardown guard from the previous
-    // one so this session's own stop markers are not swallowed.
-    STOP_PENDING.store(false, Ordering::SeqCst);
     apply_rect(child, rect);
     Ok(())
 }
