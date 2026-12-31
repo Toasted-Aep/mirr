@@ -39,7 +39,7 @@ Both need to be on the same network. After that you can close the window: Mirr w
 - The window has the shape of your phone, and turns when you turn it.
 - Volume, keep on top and full screen are in the bar. Everything else is behind the dots.
 - Zoom in up to 300% with `+` and `-`. Press `0` to go back.
-- In full screen (`F11`), move the mouse to the top edge for the bar. `Esc` takes you out.
+- In full screen (`F11`, or a double click on the bar), move the mouse to the top edge for the bar. `Esc` takes you out.
 
 ## Music
 
@@ -50,7 +50,7 @@ In a music app, tap AirPlay and pick the Mirr with something after its name, lik
 - **Play, pause, skip and move within the song** from the PC, when the app on the phone allows it.
 - **Next songs:** click the list icon beside the buttons to see what's coming. It works with Apple Music. Other apps may not share their list.
 - **Lyrics:** click the speech bubble, and the line being sung lights up.
-- **Full screen:** press `F11`, or pick it behind the dots. The cover is large there, with the lyrics or the next songs beside it.
+- **Full screen:** press `F11`, double click the top of the window, or pick it behind the dots. The cover is large there, with the lyrics or the next songs beside it.
 - **Speakers:** choose where the sound comes from in the settings.
 
 ## Behind the dots

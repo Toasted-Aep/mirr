@@ -67,6 +67,13 @@ function start(files, replies = {}) {
   return {
     box, els, calls, timers, body: doc.body, $: doc.getElementById,
     emit: (n, payload) => events[n]({ payload }), key: (k) => winOn.keydown.forEach((f) => f({ key: k, target: el(), preventDefault() {} })),
+    /** A press of the mouse; says whether Tauri, which drags and maximises, still gets to see it. */
+    press(on, detail, button = 0) {
+      let seen = true;
+      const target = { hasAttribute: (k) => k === 'data-tauri-drag-region' && on === 'bar' };
+      winOn.mousedown.forEach((f) => f({ target, detail, button, preventDefault() {}, stopImmediatePropagation() { seen = false; } }));
+      return seen;
+    },
     focus: () => winOn.focus.forEach((f) => f()),
     events, resize(w, h) { box.innerWidth = w; box.innerHeight = h; winOn.resize.forEach((f) => f()); },
     last: (cmd) => calls.filter((c) => c.cmd === cmd).pop(), count: (cmd) => calls.filter((c) => c.cmd === cmd).length
@@ -356,6 +363,22 @@ describe('music', () => {
     assert.deepEqual([t.last('set_window_shape').args.w, t.last('set_window_shape').args.h], [320, 551]);
     t.key('F11'); await tick(); t.emit('nowplaying://session', { active: false }); await tick();
     assert.deepEqual([t.body.dataset.mode, t.last('set_fullscreen').args.on, t.last('set_window_shape').args.w], ['wait', false, 400]);
+  });
+  it('a double click on the bar goes to full screen and back, and never maximises', async () => {
+    const t = await main();
+    assert.equal(t.press('bar', 2), true);                      // waiting: nothing to show in full screen
+    assert.equal(t.count('set_fullscreen'), 0);
+    play(t);
+    for (const mirror of [false, true]) {
+      if (mirror) await t.emit('mirror://started', { width: 9, height: 16 });
+      const calls = t.count('set_fullscreen');
+      assert.deepEqual([t.press('bar', 1), t.press('button', 2), t.press('bar', 2, 2)], [true, true, true]); // drags, buttons, the right button
+      assert.equal(t.count('set_fullscreen'), calls);
+      for (const on of [true, false]) {
+        assert.equal(t.press('bar', 2), false); await tick();
+        assert.equal(t.last('set_fullscreen').args.on, on);
+      }
+    }
   });
   it('full screen that came by itself with the phone goes with it', async () => {
     const t = await main({ get_settings: { ...SETTINGS, autoTheater: true } });

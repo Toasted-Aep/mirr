@@ -330,6 +330,14 @@ async function probe() {
   }
 }
 $("fullBtn").addEventListener("click", () => setFull(!full));
+/* A double click where the window is dragged would maximise it. That is Tauri's own
+   doing, on the second press, so this has to come before it. Waiting has no full screen. */
+window.addEventListener("mousedown", (e) => {
+  if (e.button !== 0 || e.detail !== 2 || mode === "wait" || !e.target.hasAttribute("data-tauri-drag-region")) return;
+  e.preventDefault();
+  e.stopImmediatePropagation();
+  setFull(!full);
+}, true);
 
 /* --- the stage: no glass, and what isn't needed goes away while the mouse rests --- */
 let staged = false;
@@ -869,7 +877,7 @@ const firstArtist = (a) => a.split(/\s*(?:,|;|&| feat\. | ft\. )\s*/i)[0] || a;
 async function askLrclib(path, params, signal) {
   const query = new URLSearchParams(Object.entries(params).filter(([, v]) => v));
   const answer = await fetch(LRCLIB + path + "?" + query, {
-    signal, headers: { "Lrclib-Client": "Mirr 1.0.2" }, credentials: "omit", referrerPolicy: "no-referrer", cache: "no-store"
+    signal, headers: { "Lrclib-Client": "Mirr 1.0.3" }, credentials: "omit", referrerPolicy: "no-referrer", cache: "no-store"
   });
   if (answer.status === 404) return null;
   if (!answer.ok) throw new Error("LRCLIB answered " + answer.status);
