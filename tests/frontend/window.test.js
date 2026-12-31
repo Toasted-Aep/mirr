@@ -49,6 +49,7 @@ function start(files, replies = {}) {
     Date, Promise, JSON, Math, Object, Set, String, Number, RegExp, isNaN, parseInt,
     URLSearchParams, AbortController, fetch: async () => ({ ok: true, status: 200, json: async () => replies.lrclib }),
     Option: function (t, v) { this.text = t; this.value = v; },
+    Image: class { set src(u) { Object.assign(this, replies.pictures && replies.pictures[u]); setTimeout(() => (this.naturalWidth ? this.onload() : this.onerror()), 0); } },
     document: doc, navigator: { clipboard: { writeText: async () => {} } }, location: { hash: '' },
     localStorage: { getItem: () => null, setItem() {} }, requestAnimationFrame: (f) => setTimeout(f, 0),
     innerWidth: 400, innerHeight: 300, screen: { availWidth: 1920 }, devicePixelRatio: 2,
@@ -294,6 +295,74 @@ describe('music', () => {
     assert.equal(t.$('wins').classList.contains('lg'), true);
     await t.emit('mirror://started', { width: 9, height: 16 });
     assert.equal(t.$('wins').classList.contains('lg'), false);
+  });
+  it('shows the whole cover above the controls, whatever the window and the cover are like', async () => {
+    const t = await main();
+    assert.deepEqual([...t.box.coverBox(320, 551, 1)], [0, 0, 320, 320]); // edge to edge at the window's own size
+    for (const [w, h] of [[320, 551], [264, 240], [900, 551], [1600, 400], [400, 1200]]) for (const ratio of [1, 16 / 9, 2 / 3]) {
+      const [x, y, cw, ch] = t.box.coverBox(w, h, ratio), glass = t.box.glassBoxes(w, h);
+      assert.ok(x >= 0 && x + cw <= w && y === 0 && Math.abs(x * 2 + cw - w) < 0.01, `${w}x${h} ${ratio}`);
+      assert.ok(Math.abs(cw / ch - ratio) < 0.01 && ch <= glass.song[1], `${w}x${h} ${ratio}`);
+      assert.ok(Math.abs(cw - w) < 0.01 || Math.abs(ch - (h - 168)) < 0.01, 'as large as fits');
+      for (const [gx, gy, gw, gh] of Object.values(glass)) assert.ok(gx >= 0 && gy >= 0 && gw > 0 && gx + gw <= w && gy + gh <= h);
+    }
+    const css = read('styles.css'), [, below, blur] = read('app.js').match(/BELOW = (\d+), BLUR = (\d+)/);
+    assert.ok(css.includes(`100vh - ${below}px`) && css.includes(`inset: -${blur * 2}vmax`) && css.includes(`filter: blur(${blur}vmax)`));
+  });
+  it('keeps the old cover until the next one is there, and only the last one asked for counts', async () => {
+    const t = await main({ pictures: { a: { naturalWidth: 600, naturalHeight: 600 }, b: { naturalWidth: 640, naturalHeight: 360 } } });
+    const shown = () => t.$('cover').style.backgroundImage;
+    play(t); t.emit('nowplaying://art', { dataUrl: 'a' }); await tick();
+    assert.equal(shown(), 'url("a")');
+    t.emit('nowplaying://art', { dataUrl: 'b' });
+    assert.equal(shown(), 'url("a")');
+    t.emit('nowplaying://art', null); await tick();
+    assert.equal(shown(), '');
+    t.emit('nowplaying://art', { dataUrl: 'broken' }); await tick();
+    assert.equal(shown(), '');
+    assert.equal(t.$('song').dataset.tone, 'dark');
+  });
+  it('has a full screen of its own, and keeps what was open on the way in and out', async () => {
+    const t = await main();
+    const has = (c) => t.body.classList.contains(c), glass = () => t.$('song').classList.contains('lg');
+    play(t); t.emit('airplay2://upnext', [{ id: '1', title: 'Later', artist: 'Band' }]);
+    await t.$('queueBtn').fire('click');
+    t.key('F11'); await tick();
+    assert.equal(t.last('set_fullscreen').args.on, true);
+    assert.deepEqual([has('stage'), has('full'), glass(), t.$('wins').classList.contains('lg')], [true, false, false, false]);
+    t.key('Escape'); await tick();
+    assert.equal(t.last('set_fullscreen').args.on, false);
+    assert.deepEqual([has('stage'), glass(), t.$('wins').classList.contains('lg'), t.$('queue').hidden], [false, true, true, false]);
+    t.key('F11'); await tick();
+    await t.emit('mirror://ended');
+  });
+  it('stays in full screen when mirroring starts and when it ends', async () => {
+    const t = await main();
+    const looks = () => [t.body.dataset.mode, ...['stage', 'full', 'idle'].map((c) => t.body.classList.contains(c)), t.$('wins').classList.contains('lg')];
+    play(t); t.key('F11'); await tick();
+    const [calls, shapes] = [t.count('set_fullscreen'), t.count('set_window_shape')];
+    await t.emit('mirror://started', { width: 9, height: 16 }); await tick();
+    assert.deepEqual(looks(), ['mirror', false, true, false, false]);
+    t.emit('mirror://ended'); await tick();
+    assert.deepEqual(looks(), ['music', true, false, false, false]);
+    assert.deepEqual([t.count('set_fullscreen'), t.count('set_window_shape')], [calls, shapes]); // the window was left alone
+    await t.emit('mirror://started', { width: 9, height: 16 }); await tick();
+    const fits = t.count('fit_video');
+    t.key('F11'); await tick();                                 // out: a window with the phone's shape
+    assert.deepEqual([t.last('set_fullscreen').args.on, t.count('fit_video') > fits], [false, true]);
+    t.key('F11'); await tick(); t.emit('mirror://ended'); await tick();
+    t.key('Escape'); await tick();                              // entered over the phone, left over a song
+    assert.deepEqual(looks(), ['music', false, false, false, true]);
+    assert.deepEqual([t.last('set_window_shape').args.w, t.last('set_window_shape').args.h], [320, 551]);
+    t.key('F11'); await tick(); t.emit('nowplaying://session', { active: false }); await tick();
+    assert.deepEqual([t.body.dataset.mode, t.last('set_fullscreen').args.on, t.last('set_window_shape').args.w], ['wait', false, 400]);
+  });
+  it('full screen that came by itself with the phone goes with it', async () => {
+    const t = await main({ get_settings: { ...SETTINGS, autoTheater: true } });
+    play(t); await t.emit('mirror://started', { width: 9, height: 16 }); await tick();
+    assert.equal(t.last('set_fullscreen').args.on, true);
+    t.emit('mirror://ended'); await tick();
+    assert.deepEqual([t.body.dataset.mode, t.last('set_fullscreen').args.on, t.last('set_window_shape').args.w], ['music', false, 320]);
   });
   it('pauses an AirPlay 2 session here', async () => {
     const t = await main();

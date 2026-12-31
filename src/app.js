@@ -158,10 +158,12 @@ $("retry").addEventListener("click", startReceiver);
 /* ---------- modes ---------- */
 function setMode(next) {
   if (mode === next) return;
-  if (mode === "mirror" && full) setFull(false);
+  /* full screen stays from music to the phone's screen and back, unless it came by itself */
+  if (full && (next === "wait" || (next === "music" && fullFrom === "auto"))) setFull(false);
   mode = next;
   document.body.dataset.mode = next;
   glassStrip(next === "music");
+  if (full) dressFull();
   forgetJump();
   openView("", false);
   openVolume(false);
@@ -172,6 +174,7 @@ function setMode(next) {
 
 function shapeWindow() {
   if (mode === "mirror") return fitVideo();
+  if (full) return;
   asked = null;
   const [w, h] = mode === "music" ? MUSIC_SIZE : WAIT_SIZE;
   return call("set_window_shape", { w, h, minW: mode === "music" ? 264 : 320, minH: 240 }).catch(() => {});
@@ -232,7 +235,7 @@ async function startMirror(p) {
   const size = await call("mirror_size").catch(() => null);
   if (size && (!p || p.engine !== "scrcpy")) setPicture(size[0], size[1]);
   wasHidden = !!(await call("bring_forward").catch(() => false));
-  if (settings.autoTheater) setFull(true);
+  if (settings.autoTheater) setFull(true, "auto");
 }
 
 function endMirror() {
@@ -277,20 +280,37 @@ const stepZoom = (by) => {
   setZoom(ZOOMS[Math.max(0, Math.min(ZOOMS.length - 1, i + by))]);
 };
 
-/* ---------- full screen: the strip comes down at the top edge ---------- */
+/* ---------- full screen ----------
+   For the phone's screen the strip comes down at the top edge. Music has a layout
+   of its own there, the stage: see .stage in styles.css. */
 let full = false;
+let fullFrom = "";                      // the mode it was entered in, or "auto" by the setting
 let probing = null;
 let leftAt = 0;
-function setFull(on) {
-  on = !!on && mode === "mirror";
+function setFull(on, from = mode) {
+  on = !!on && mode !== "wait";
   if (full === on) return;
+  const was = fullFrom;
   full = on;
-  document.body.classList.toggle("full", on);
-  document.body.classList.remove("peek");
+  fullFrom = on ? from : "";
   $("fullBtn").setAttribute("aria-pressed", String(on));
+  if (!on || mode === "mirror") dressFull();
+  call("set_fullscreen", { on }).catch(() => {}).then(() => {
+    reportRectSoon();
+    if (full && mode === "music") dressFull(); // the stage is set once the window has its new size
+    if (full || mode === "wait") return;
+    /* Windows brings back the window from before, which may have had the other one's shape */
+    if (mode === "mirror" || was !== "music") shapeWindow();
+  });
+}
+/** Put on what full screen looks like in this mode, or take it all off. */
+function dressFull() {
+  const video = full && mode === "mirror";
+  document.body.classList.toggle("full", video);
+  document.body.classList.remove("peek");
   clearInterval(probing);
-  probing = on && TAURI ? setInterval(probe, 120) : null;
-  call("set_fullscreen", { on }).catch(() => {}).then(() => { reportRectSoon(); if (!on) fitVideo(); });
+  probing = video && TAURI ? setInterval(probe, 120) : null;
+  setStage(full && mode === "music");
 }
 let probeBusy = false;
 async function probe() {
@@ -310,6 +330,38 @@ async function probe() {
   }
 }
 $("fullBtn").addEventListener("click", () => setFull(!full));
+
+/* --- the stage: no glass, and what isn't needed goes away while the mouse rests --- */
+let staged = false;
+let idleTimer = null;
+let mouseAt = "";
+function setStage(on) {
+  if (staged === on) return;
+  staged = on;
+  document.body.classList.toggle("stage", on);
+  glassStrip(!on && mode === "music");
+  $("song").classList.toggle("lg", !on);
+  if (!on && window.LiquidGlass) window.LiquidGlass.init();
+  wake();
+  followLyrics(true);
+  if (on) ["songTitle", "songArtist", "songBar", "songTimes", "keys"].forEach((id, i) =>
+    animate($(id), [{ opacity: 0, transform: "translateY(24px)" }, {}], 520, { delay: 60 + i * 32 }));
+}
+function wake() {
+  clearTimeout(idleTimer);
+  document.body.classList.remove("idle");
+  if (staged) idleTimer = setTimeout(() => {
+    if (moving || $("moreBtn").getAttribute("aria-expanded") === "true") return wake();
+    document.body.classList.add("idle");
+  }, 3000);
+}
+window.addEventListener("mousemove", (e) => {
+  /* the browser also reports a mouse that lies still when the page moves under it */
+  const at = e.screenX + "," + e.screenY;
+  if (at !== mouseAt && staged) wake();
+  mouseAt = at;
+});
+window.addEventListener("pointerdown", wake);
 
 /* ---------- keep on top ---------- */
 function applyPin() {
@@ -522,9 +574,17 @@ function setMeta(m) {
   }
 }
 /* ---------- the glass over the cover: light or dark, after what lies behind it ---------- */
-const GLASS = {                         // each piece and its place in the window: x, y, w, h from 0 to 1
-  tools: [0.02, 0.01, 0.23, 0.07], stripNote: [0.27, 0.01, 0.33, 0.07], wins: [0.62, 0.01, 0.36, 0.07], song: [0.02, 0.7, 0.96, 0.29]
-};
+const BELOW = 168, BLUR = 9;              // px and vmax; keep in sync with .cover in styles.css
+/** Where the whole cover lies in a window of w by h: x, y, w, h. */
+function coverBox(w, h, ratio) {
+  const cw = Math.min(w, (h - BELOW) * ratio);
+  return [(w - cw) / 2, 0, cw, cw / ratio];
+}
+/** Each piece of glass and its place, with the list and the lyrics closed. */
+function glassBoxes(w, h) {
+  const song = Math.min(w - 16, 600);
+  return { tools: [8, 8, 72, 36], stripNote: [88, 8, w - 216, 36], wins: [w - 120, 8, 112, 36], song: [(w - song) / 2, h - 161, song, 153] };
+}
 /** The strip's buttons lie on glass only while the cover is behind them. */
 function glassStrip(onCover) {
   ["tools", "stripNote", "wins"].forEach((id) => $(id).classList.toggle("lg", onCover));
@@ -533,37 +593,60 @@ function glassStrip(onCover) {
 function setTone(id, tone) {
   $(id).dataset.tone = $(id).dataset.lgTone = tone;
 }
-async function matchGlass(url) {
+/** Draw the window's background small, as .cover lays it out, and look behind each piece. */
+function matchGlass() {
+  const [w, h] = mode === "music" ? [innerWidth, innerHeight] : MUSIC_SIZE;
+  const boxes = glassBoxes(w, h);
   const tones = {};
   try {
-    if (url) {
-      const img = new Image();
-      img.src = url;
-      await img.decode();
-      const [w, h] = MUSIC_SIZE.map((n) => Math.round(n / 5));
-      const k = Math.max(w / img.naturalWidth, h / img.naturalHeight); // cut like the cover itself
-      const pen = Object.assign(document.createElement("canvas"), { width: w, height: h }).getContext("2d", { willReadFrequently: true });
-      pen.drawImage(img, (w - img.naturalWidth * k) / 2, (h - img.naturalHeight * k) / 2, img.naturalWidth * k, img.naturalHeight * k);
-      Object.entries(GLASS).forEach(([id, [x, y, bw, bh]]) => {
-        tones[id] = toneOf(pen.getImageData(Math.round(x * w), Math.round(y * h), Math.round(bw * w), Math.round(bh * h)).data);
-      });
+    if (coverImg) {
+      const small = (n) => Math.max(1, Math.round(n / 5));
+      const pen = Object.assign(document.createElement("canvas"), { width: small(w), height: small(h) }).getContext("2d", { willReadFrequently: true });
+      const [iw, ih] = [coverImg.naturalWidth, coverImg.naturalHeight];
+      const blur = Math.max(w, h) * BLUR / 100;
+      const k = Math.max((w + 4 * blur) / iw, (h + 4 * blur) / ih);
+      pen.scale(1 / 5, 1 / 5);
+      pen.fillStyle = "#1c1c1c";
+      pen.fillRect(0, 0, w, h);
+      pen.filter = `blur(${blur / 5}px)`;
+      pen.drawImage(coverImg, (w - iw * k) / 2, (h - ih * k) / 2, iw * k, ih * k);
+      pen.filter = "none";
+      pen.drawImage(coverImg, ...coverBox(w, h, iw / ih));
+      Object.entries(boxes).forEach(([id, box]) => { tones[id] = toneOf(pen.getImageData(...box.map(small)).data); });
     }
   } catch (_) {}                        // a picture that can't be read gets dark glass
-  if (url === coverUrl) Object.keys(GLASS).forEach((id) => setTone(id, tones[id] || "dark"));
+  Object.keys(boxes).forEach((id) => setTone(id, tones[id] || "dark"));
 }
+let matchTimer = null;
+window.addEventListener("resize", () => {
+  clearTimeout(matchTimer);
+  matchTimer = setTimeout(() => { if (mode === "music") { matchGlass(); followLyrics(true); } }, 80);
+});
 
+const loadPicture = (url) => new Promise((done) => {
+  const img = new Image();
+  img.onload = () => done(img.naturalWidth && img.naturalHeight ? img : null);
+  img.onerror = () => done(null);
+  img.src = url;
+});
 let coverUrl = "";
-function setCover(url) {
+let coverImg = null;                    // the picture on screen, or null for none
+async function setCover(url) {
   url = url || "";
   if (url === coverUrl) return;
   coverUrl = url;
+  /* its shape has to be known first; until then the old cover stays */
+  const img = url ? await loadPicture(url) : null;
+  if (url !== coverUrl) return;
+  coverImg = img;
   /* the old cover lies over the new one and fades, so there is never a gap */
   if (mode === "music") {
     leaveGhost($("cover"), [{}, { opacity: 0 }], 420);
     animate($("cover"), [{ scale: 1.06 }, { scale: 1 }], 600);
   }
-  $("cover").style.backgroundImage = url ? `url("${url}")` : "";
-  matchGlass(url);
+  $("cover").style.setProperty("--ratio", img ? img.naturalWidth / img.naturalHeight : 1);
+  $("cover").style.backgroundImage = img ? `url("${url}")` : "";
+  matchGlass();
 }
 
 /* ---------- the songs to come: a button, and the list it opens ---------- */
@@ -786,7 +869,7 @@ const firstArtist = (a) => a.split(/\s*(?:,|;|&| feat\. | ft\. )\s*/i)[0] || a;
 async function askLrclib(path, params, signal) {
   const query = new URLSearchParams(Object.entries(params).filter(([, v]) => v));
   const answer = await fetch(LRCLIB + path + "?" + query, {
-    signal, headers: { "Lrclib-Client": "Mirr 1.0.1" }, credentials: "omit", referrerPolicy: "no-referrer", cache: "no-store"
+    signal, headers: { "Lrclib-Client": "Mirr 1.0.2" }, credentials: "omit", referrerPolicy: "no-referrer", cache: "no-store"
   });
   if (answer.status === 404) return null;
   if (!answer.ok) throw new Error("LRCLIB answered " + answer.status);
@@ -906,7 +989,7 @@ function followLyrics(jump) {
   if (Date.now() < readingUntil && !jump) return;
   const box = $("lyrics");
   const was = box.scrollTop;
-  box.scrollTop = rows[Math.max(0, now)].el.offsetTop - box.clientHeight * 0.22;
+  box.scrollTop = rows[Math.max(0, now)].el.offsetTop - box.clientHeight * (staged ? 0.38 : 0.22);
   if (!jump) glide(rows, now, box.scrollTop - was, box);
 }
 /** The page is in its new place already; its lines catch up, the lower ones a
@@ -1083,6 +1166,7 @@ async function menuItems() {
   if (mode === "mirror") {
     items.push({ label: "Zoom", items: ZOOMS.map((z) => ({ id: "zoom:" + z, label: z + "%", checked: z === zoom })) });
   }
+  if (mode === "music") items.push({ id: "full", label: "Full screen", checked: full });
   items.push({ id: "received", label: "Open received files" });
   if (mode === "mirror") items.push({ id: "stop", label: "Stop mirroring" });
   items.push({}, { id: "settings", label: "Settings" });
@@ -1115,6 +1199,7 @@ function picked(id) {
     case "android": mirrorAndroid(arg); break;
     case "android-ip": if (mode === "wait") askAddress(true); else note("Stop mirroring first", { bad: true }); break;
     case "zoom": setZoom(Number(arg)); break;
+    case "full": setFull(!full); break;
     case "received": openReceived(); break;
     case "stop": stopMirroring(); break;
     case "settings": call("open_settings").catch(failed("Couldn't open settings")); if (!TAURI) location.href = "settings.html"; break;
@@ -1128,11 +1213,12 @@ $("moreBtn").addEventListener("click", async () => {
 
 /* ---------- keys ---------- */
 window.addEventListener("keydown", (e) => {
+  if (staged) wake();
   if (/^(INPUT|SELECT|TEXTAREA)$/.test((e.target || {}).tagName || "")) {
     if (e.key === "Escape") askAddress(false);
     return;
   }
-  if (e.key === "Escape") { openView(""); return setFull(false); }
+  if (e.key === "Escape") return full ? setFull(false) : openView("");
   if (e.key === "F11") { e.preventDefault(); return setFull(!full); }
   if (mode === "music" && e.key === " " && (e.target || {}).tagName !== "BUTTON") { e.preventDefault(); return transport("playpause"); }
   if (mode !== "mirror") return;

@@ -19,7 +19,7 @@ You need a 64-bit PC with Windows 11.
    winget install --id leapbtw.uxplay -e --version 1.72.1.3
    ```
 
-   Mirr 1.0.1 can also use UxPlay 2, but that's new and hasn't been tried with a real iPhone. If you have both, Mirr takes 1.72.
+   Mirr can also use UxPlay 2, but that's new and hasn't been tried with a real iPhone. If you have both, Mirr takes 1.72.
 
 3. When Windows asks about the firewall, allow Mirr and UxPlay on private networks.
 
@@ -50,6 +50,7 @@ In a music app, tap AirPlay and pick the Mirr with something after its name, lik
 - **Play, pause, skip and move within the song** from the PC, when the app on the phone allows it.
 - **Next songs:** click the list icon beside the buttons to see what's coming. It works with Apple Music. Other apps may not share their list.
 - **Lyrics:** click the speech bubble, and the line being sung lights up.
+- **Full screen:** press `F11`, or pick it behind the dots. The cover is large there, with the lyrics or the next songs beside it.
 - **Speakers:** choose where the sound comes from in the settings.
 
 ## Behind the dots
