@@ -877,7 +877,7 @@ const firstArtist = (a) => a.split(/\s*(?:,|;|&| feat\. | ft\. )\s*/i)[0] || a;
 async function askLrclib(path, params, signal) {
   const query = new URLSearchParams(Object.entries(params).filter(([, v]) => v));
   const answer = await fetch(LRCLIB + path + "?" + query, {
-    signal, headers: { "Lrclib-Client": "Mirr 1.0.3" }, credentials: "omit", referrerPolicy: "no-referrer", cache: "no-store"
+    signal, headers: { "Lrclib-Client": "Mirr 1.0.4" }, credentials: "omit", referrerPolicy: "no-referrer", cache: "no-store"
   });
   if (answer.status === 404) return null;
   if (!answer.ok) throw new Error("LRCLIB answered " + answer.status);

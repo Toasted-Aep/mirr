@@ -946,7 +946,9 @@ pub fn video_size() -> Option<(u32, u32)> {
 fn handle_log_line(app: &AppHandle, line: &str) {
     if let Some(entry) = crate::announce::parse(line) {
         #[cfg(windows)]
-        crate::announce::announce(entry);
+        if let Some(entry) = crate::announce::without_music(entry) {
+            crate::announce::announce(entry);
+        }
         return;
     }
     let l = line.to_lowercase();

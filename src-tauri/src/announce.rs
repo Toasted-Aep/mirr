@@ -9,6 +9,9 @@
 //!
 //! UxPlay 2 has Apple's `dnssd.dll` in its own folder, where Windows looks
 //! first. It still announces itself, nothing arrives here, and Mirr adds nothing.
+//!
+//! Music has an entry of its own (`airplay2`), with the next songs. So the
+//! screen entry keeps out of the phone's music list, see `without_music`.
 
 /// What UxPlay wanted to announce.
 #[derive(Debug, Clone, PartialEq)]
@@ -30,6 +33,35 @@ pub fn parse(line: &str) -> Option<Entry> {
     let txt = parts.next().unwrap_or(Some(Vec::new()))?;
     let plain = |s: &[u8]| !s.is_empty() && !s.contains(&0);
     (plain(&name) && plain(&kind) && port != 0).then_some(Entry { name, kind, port, txt })
+}
+
+/// The entry without its offer to play music. None for UxPlay's music entry,
+/// which isn't announced at all.
+pub fn without_music(mut entry: Entry) -> Option<Entry> {
+    if entry.kind == b"_raop._tcp" {
+        return None;
+    }
+    if entry.kind != b"_airplay._tcp" {
+        return Some(entry);
+    }
+    let (mut txt, mut rest) = (Vec::new(), &entry.txt[..]);
+    while let Some((&len, tail)) = rest.split_first() {
+        let (record, tail) = tail.split_at_checked(len as usize)?;
+        let record = no_audio_bit(record).unwrap_or_else(|| record.to_vec());
+        txt.push(record.len() as u8);
+        txt.extend(record);
+        rest = tail;
+    }
+    entry.txt = txt;
+    Some(entry)
+}
+
+/// "features=0x5A7FFEE6,0x0" without bit 9, which says that it plays audio.
+fn no_audio_bit(record: &[u8]) -> Option<Vec<u8>> {
+    let value = std::str::from_utf8(record).ok()?.strip_prefix("features=0x")?;
+    let (low, high) = value.split_once(',')?;
+    let low = u32::from_str_radix(low, 16).ok()? & !(1 << 9);
+    Some(format!("features=0x{low:X},{high}").into_bytes())
 }
 
 #[cfg(windows)]
@@ -154,6 +186,20 @@ mod tests {
         assert_eq!(entry.port, 7101);
         assert_eq!(entry.txt, b"\x08pw=false");
         assert_eq!(parse("mirr-announce 4d 5f61 1bbd ").unwrap().txt, b"");
+    }
+
+    #[test]
+    fn keeps_out_of_the_music_list() {
+        let entry = |kind: &str| Entry {
+            name: b"T".to_vec(),
+            kind: kind.as_bytes().to_vec(),
+            port: 7100,
+            txt: b"\x08pw=false\x17features=0x5A7FFEE6,0x0\x04vv=2".to_vec(),
+        };
+        let screen = without_music(entry("_airplay._tcp")).unwrap();
+        assert_eq!(screen.txt, b"\x08pw=false\x17features=0x5A7FFCE6,0x0\x04vv=2");
+        assert_eq!(without_music(entry("_raop._tcp")), None);
+        assert_eq!(without_music(entry("_other._tcp")), Some(entry("_other._tcp")));
     }
 
     #[test]

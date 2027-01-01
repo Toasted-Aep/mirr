@@ -1,6 +1,6 @@
 [package]
 name = "mirr"
-version = "1.0.3"
+version = "1.0.4"
 description = "Your iPhone's screen and music on your Windows PC"
 license = "MIT"
 repository = "https://github.com/Toasted-Aep/mirr"
